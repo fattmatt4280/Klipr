@@ -21,6 +21,16 @@ class Config:
     storage_bucket: str = os.environ.get("KLIPR_STORAGE_BUCKET", "klipr")
     openrouter_api_key: str = os.environ.get("OPENROUTER_API_KEY", "")
     openrouter_base: str = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+    # Swap worker: OpenRouter fetches the source clip from a public HTTPS URL,
+    # so the worker stages each chunk under a signed URL on this API's own
+    # public origin (Caddy reverse-proxies the whole domain to the API).
+    # KLIPR_PUBLIC_BASE_URL e.g. https://klipr.dreamwebworkz.com — no trailing slash.
+    # KLIPR_SWAP_SIGNING_SECRET signs those URLs (HMAC, 1h expiry); without it
+    # swap jobs fail loudly instead of serving unsigned source clips.
+    # KLIPR_SWAP_STAGING_DIR is shared by the API + worker processes on the VPS.
+    public_base_url: str = os.environ.get("KLIPR_PUBLIC_BASE_URL", "").rstrip("/")
+    swap_signing_secret: str = os.environ.get("KLIPR_SWAP_SIGNING_SECRET", "")
+    swap_staging_dir: str = os.environ.get("KLIPR_SWAP_STAGING_DIR", "swap-staging")
     billing_enabled: bool = _bool(os.environ.get("KLIPR_BILLING_ENABLED"), False)
     crm_log_path: str = os.environ.get("KLIPR_CRM_LOG", "crm/events.jsonl")
     auth_token_file: str = os.environ.get("KLIPR_AUTH_TOKEN_FILE", ".klipr_admin_token")

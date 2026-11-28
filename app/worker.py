@@ -59,6 +59,24 @@ def run_once():
                       kind=kind, asset_id=out["asset_id"], source_url=out["source_url"],
                       platform=out["platform"], uploader=out.get("uploader"))
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
+        elif kind == "swap":
+            from app import swap as sw
+            out = sw.execute_swap(conn, get_storage(CONFIG), user_id, payload, job_id=jid)
+            queue.set_result(conn, jid, {"render_id": out["render_id"], "project_id": out["project_id"],
+                                         "kind": out["kind"], "lane": out["lane"],
+                                         "file_path": out["file_path"], "asset_id": out["asset_id"],
+                                         "duration_sec": out["duration_sec"], "chunks": out["chunks"],
+                                         "source_asset_id": out["source_asset_id"]})
+            log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
+        elif kind == "clip_cut":
+            from app import clipcut as cc
+            out = cc.execute_clip_cut(conn, get_storage(CONFIG), user_id, payload, job_id=jid)
+            queue.set_result(conn, jid, {"project_id": out["project_id"],
+                                         "source_asset_id": out["source_asset_id"],
+                                         "source_url": out["source_url"],
+                                         "source_duration_sec": out["source_duration_sec"],
+                                         "count": out["count"], "shorts": out["shorts"]})
+            log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         else:
             raise RuntimeError(f"unknown job kind: {kind}")
         queue.finish(conn, jid, True); print(f"done {jid} {kind}"); return True

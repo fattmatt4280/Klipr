@@ -10,6 +10,15 @@ Step 6 (user token ONLY, never the admin token, never client-supplied user_id):
   enqueues an ffmpeg_effect job; user token only),
   POST /media/fetch (import from link, own-content only, enqueues a
   media_fetch job; user token only, 60s / 100 MB caps),
+  POST /swap (swap lanes: character / product / viral via FLUX Video
+  Edit on OpenRouter; enqueues a swap job; user token only. source_url
+  may be a library asset, a direct video-file URL, or a pasted TikTok /
+  IG / YouTube link — third-party links are downloaded directly by the
+  worker with yt-dlp, NO own-content attestation, per Matt 2026-11-28),
+  POST /clip (clipping lane: cut moments into 9:16 shorts; enqueues a
+  clip_cut job; user token only),
+  GET /swap-source/<job_id>/<chunk> (public, HMAC-signed + expiring —
+  serves staged swap chunks to OpenRouter; no bearer token),
   POST /external_posts, GET /external_posts,
   POST /metric_snapshots, POST /inquiries, GET /weekly_report?brand_id=<uuid>
 Protected endpoints require: Authorization: Bearer <token>
@@ -93,6 +102,28 @@ class H(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         if path == "/health":
             return self._send(200, {"status": "ok", "env": CONFIG.env, "billing_enabled": CONFIG.billing_enabled, "phase": "6", "dww_mount": True})
+        # Swap source chunks: public, HMAC-signed + expiring. OpenRouter
+        # fetches the staged chunk from this URL, so no bearer token can
+        # be presented — the signed URL itself is the credential. The
+        # worker deletes the staging dir when the job ends.
+        if path.startswith("/swap-source/"):
+            parts = [p for p in path.split("/") if p]
+            if len(parts) != 3:
+                return self._send(404, {"error": "not found"})
+            _, job_id, chunk_name = parts
+            exp = qs.get("exp", [None])[0]
+            sig = qs.get("sig", [None])[0]
+            from app import swap as sw
+            if not sw.verify_source_token(CONFIG.swap_signing_secret, job_id, chunk_name, exp, sig):
+                return self._send(403, {"error": "invalid or expired swap source link"})
+            try:
+                full = sw.staging_path(CONFIG.swap_staging_dir, job_id, chunk_name)
+            except ValueError:
+                return self._send(404, {"error": "not found"})
+            import os as _os
+            if not _os.path.exists(full):
+                return self._send(404, {"error": "swap source chunk not found (job may have finished)"})
+            return self._send_inline_file(full, "video/mp4")
         # Step 6 render download: user token only, render must belong to the token user.
         if path.startswith("/renders/") and path.endswith("/file"):
             auth = self._auth_user()
@@ -202,7 +233,7 @@ class H(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         # Step 6 writes: user token only
-        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
+        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
             auth = self._auth_user()
             if not auth: return self._send(401, {"error": "unauthorized: user token required"})
             user_id, is_admin = auth
@@ -272,8 +303,8 @@ class H(BaseHTTPRequestHandler):
                                 return self._send(400, {"error": f"asset not found or not owned: {aid}"})
                             if str(row[1]) != str(brand_id):
                                 return self._send(400, {"error": f"asset belongs to a different brand: {aid}"})
-                            if row[4] != "video_clip":
-                                return self._send(400, {"error": f"effects v1 only handles video_clip assets, got kind={row[4]} for asset {aid}"})
+                            if row[2] != "video_clip":
+                                return self._send(400, {"error": f"effects v1 only handles video_clip assets, got kind={row[2]} for asset {aid}"})
                             if row[7] != "active":
                                 return self._send(400, {"error": f"asset is not active (status={row[7]}): {aid}"})
                     conn.rollback()
@@ -287,6 +318,121 @@ class H(BaseHTTPRequestHandler):
                                         brand_id=str(brand_id), project_id=project_id, is_admin=False)
                     return self._send(201, {"job_id": str(jid), "status": "queued",
                                             "effect": effect, "project_id": project_id})
+                if path == "/swap":
+                    # Swap lanes (UGC / Product Swap / Viral): FLUX Video
+                    # Edit via OpenRouter. Enqueue only — the submit /
+                    # poll / download runs in the worker, never in this
+                    # handler. One fresh project per request (synthesized
+                    # blueprint) so the render row has a project_id and
+                    # the freeze rule can never block a re-run. Poll
+                    # GET /jobs for the job payload, which the worker
+                    # merges render_id into on completion; download via
+                    # GET /renders/<render_id>/file.
+                    # Source: an asset_id (library clip) OR a source_url
+                    # — a direct video-file URL or a pasted TikTok / IG /
+                    # YouTube link. Third-party links are downloaded by
+                    # the worker with yt-dlp, NO own-content attestation
+                    # (Matt 2026-11-28: third-party clips ARE the model
+                    # for swap; the swap is the transformation).
+                    from app import swap as sw
+                    brand_id = body.get("brand_id")
+                    try:
+                        cleaned = sw.validate_swap_request(
+                            body.get("kind"), body.get("lane"),
+                            asset_id=body.get("asset_id"), source_url=body.get("source_url"),
+                            character=body.get("character"), product=body.get("product"),
+                            edit_prompt=body.get("edit_prompt"))
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
+                    if not brand_id:
+                        return self._send(400, {"error": "brand_id is required"})
+                    asset_ids = [cleaned["asset_id"]] if cleaned.get("asset_id") else []
+                    with conn.cursor() as cur:
+                        s6.set_user_context(cur, user_id, False)
+                        cur.execute("SELECT id FROM brands WHERE id=%s AND user_id=%s", (brand_id, user_id))
+                        if not cur.fetchone():
+                            return self._send(400, {"error": "brand not found or not owned by this user"})
+                        for aid in asset_ids:
+                            row = s6._check_asset_owner(cur, aid, user_id)
+                            if not row:
+                                return self._send(400, {"error": f"asset not found or not owned: {aid}"})
+                            if str(row[1]) != str(brand_id):
+                                return self._send(400, {"error": f"asset belongs to a different brand: {aid}"})
+                            if row[2] != "video_clip":
+                                return self._send(400, {"error": f"swap needs a video_clip source asset, got kind={row[2]} for asset {aid}"})
+                            if row[7] != "active":
+                                return self._send(400, {"error": f"asset is not active (status={row[7]}): {aid}"})
+                    conn.rollback()
+                    blueprint = sw.build_swap_blueprint(cleaned["kind"], cleaned["lane"], asset_ids)
+                    proj = s6.create_project(conn, user_id, brand_id, blueprint, asset_ids)
+                    project_id = proj["project_id"]
+                    payload = dict(cleaned)
+                    payload.update({"project_id": project_id, "brand_id": str(brand_id)})
+                    jid = queue.enqueue(conn, user_id, "swap", payload,
+                                        brand_id=str(brand_id), project_id=project_id, is_admin=False)
+                    return self._send(201, {"job_id": str(jid), "status": "queued",
+                                            "kind": cleaned["kind"], "lane": cleaned["lane"],
+                                            "project_id": project_id})
+                if path == "/clip":
+                    # Clipping lane: cut moments into vertical 9:16
+                    # shorts. Enqueue only — ffmpeg runs in the worker,
+                    # never in this handler. One fresh project per
+                    # request (recipe_name "clip_cut"). Poll GET /jobs
+                    # for the job payload, which the worker merges the
+                    # shorts list into on completion; each short is a
+                    # normal video_clip asset, listed via GET /assets
+                    # and served via GET /assets/<id>/file.
+                    # Moment DETECTION is not part of v1: moments are
+                    # supplied by the caller (app or user). No
+                    # transcription / scoring pipeline is invented here.
+                    from app import clipcut as cc
+                    brand_id = body.get("brand_id")
+                    try:
+                        moments = cc.validate_clip_request(body.get("moments"))
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
+                    if not brand_id:
+                        return self._send(400, {"error": "brand_id is required"})
+                    asset_id = body.get("asset_id")
+                    source_url = body.get("source_url")
+                    if bool(asset_id) == bool(source_url):
+                        return self._send(400, {"error": "exactly one of asset_id or source_url is required"})
+                    if source_url is not None:
+                        from urllib.parse import urlparse as _urlparse
+                        _p = _urlparse(str(source_url))
+                        if _p.scheme not in ("http", "https") or not _p.hostname:
+                            return self._send(400, {"error": "source_url must be an http(s) URL"})
+                    asset_ids = [asset_id] if asset_id else []
+                    with conn.cursor() as cur:
+                        s6.set_user_context(cur, user_id, False)
+                        cur.execute("SELECT id FROM brands WHERE id=%s AND user_id=%s", (brand_id, user_id))
+                        if not cur.fetchone():
+                            return self._send(400, {"error": "brand not found or not owned by this user"})
+                        for aid in asset_ids:
+                            row = s6._check_asset_owner(cur, aid, user_id)
+                            if not row:
+                                return self._send(400, {"error": f"asset not found or not owned: {aid}"})
+                            if str(row[1]) != str(brand_id):
+                                return self._send(400, {"error": f"asset belongs to a different brand: {aid}"})
+                            if row[2] != "video_clip":
+                                return self._send(400, {"error": f"clip_cut needs a video_clip source asset, got kind={row[2]} for asset {aid}"})
+                            if row[7] != "active":
+                                return self._send(400, {"error": f"asset is not active (status={row[7]}): {aid}"})
+                    conn.rollback()
+                    blueprint = cc.build_clip_blueprint(asset_ids)
+                    proj = s6.create_project(conn, user_id, brand_id, blueprint, asset_ids)
+                    project_id = proj["project_id"]
+                    payload = {"project_id": project_id, "brand_id": str(brand_id),
+                               "moments": moments}
+                    if asset_id:
+                        payload["asset_id"] = str(asset_id)
+                    else:
+                        payload["source_url"] = str(source_url)
+                    jid = queue.enqueue(conn, user_id, "clip_cut", payload,
+                                        brand_id=str(brand_id), project_id=project_id, is_admin=False)
+                    return self._send(201, {"job_id": str(jid), "status": "queued",
+                                            "project_id": project_id,
+                                            "shorts": len(moments)})
                 if path == "/assets":
                     out = s6.upload_asset(conn, get_storage(CONFIG), user_id, body["brand_id"], body["kind"], body["category"],
                                           body.get("source_origin"), body.get("production_method"), body["filename"],
