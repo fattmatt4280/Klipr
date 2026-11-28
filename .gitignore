@@ -17,3 +17,10 @@ __pycache__/
 venv/
 .DS_Store
 .klipr_user_tokens
+
+# Demo media: stays on disk, never in git (large binaries).
+*.mp4
+demo/
+demo-fonts/
+character-swap/
+music-library/
