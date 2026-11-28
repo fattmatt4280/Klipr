@@ -35,6 +35,17 @@ def run_once():
                 raise RuntimeError("render job missing project_id")
             out = s6.render_project(conn, get_storage(CONFIG), VideoAdapter(OpenRouterAdapter(CONFIG, CONFIG.crm_log_path)), user_id, pid)
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
+        elif kind == "media_fetch":
+            from app import media_fetch as mf
+            from app.storage import get_storage
+            out = mf.execute_media_fetch(conn, get_storage(CONFIG), user_id, payload, job_id=jid)
+            queue.set_result(conn, jid, {"asset_id": out["asset_id"], "source_url": out["source_url"],
+                                         "platform": out["platform"], "uploader": out.get("uploader"),
+                                         "duration": out.get("duration")})
+            log_event(CONFIG.crm_log_path, "media_fetch_done", user_id=str(user_id), job_id=str(jid),
+                      kind=kind, asset_id=out["asset_id"], source_url=out["source_url"],
+                      platform=out["platform"], uploader=out.get("uploader"))
+            log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         else:
             raise RuntimeError(f"unknown job kind: {kind}")
         queue.finish(conn, jid, True); print(f"done {jid} {kind}"); return True

@@ -6,6 +6,8 @@ Step 6 (user token ONLY, never the admin token, never client-supplied user_id):
   POST /assets, POST /assets/<id>/activate, GET /assets,
   POST /projects, GET /projects, POST /projects/<id>/render, GET /renders,
   GET /renders/<id>/file (download the finished MP4, user token only),
+  POST /media/fetch (import from link, own-content only, enqueues a
+  media_fetch job; user token only, 60s / 100 MB caps),
   POST /external_posts, GET /external_posts,
   POST /metric_snapshots, POST /inquiries, GET /weekly_report?brand_id=<uuid>
 Protected endpoints require: Authorization: Bearer <token>
@@ -188,17 +190,17 @@ class H(BaseHTTPRequestHandler):
                     return self._send(200, {"brands": [{"id": str(r[0]), "name": r[1]} for r in cur.fetchall()]})
                 if path.startswith("/jobs"):
                     if user_id:
-                        cur.execute("SELECT id, kind, status, attempts, credit_cost, created_at, error FROM jobs WHERE user_id=%s ORDER BY created_at DESC LIMIT 50", (user_id,))
+                        cur.execute("SELECT id, kind, status, attempts, credit_cost, created_at, error, payload FROM jobs WHERE user_id=%s ORDER BY created_at DESC LIMIT 50", (user_id,))
                     else:
-                        cur.execute("SELECT id, kind, status, attempts, credit_cost, created_at, error FROM jobs ORDER BY created_at DESC LIMIT 50")
-                    return self._send(200, {"jobs": [{"id": str(r[0]), "kind": r[1], "status": r[2], "attempts": r[3], "credit_cost": r[4], "created_at": str(r[5]), "error": r[6]} for r in cur.fetchall()]})
+                        cur.execute("SELECT id, kind, status, attempts, credit_cost, created_at, error, payload FROM jobs ORDER BY created_at DESC LIMIT 50")
+                    return self._send(200, {"jobs": [{"id": str(r[0]), "kind": r[1], "status": r[2], "attempts": r[3], "credit_cost": r[4], "created_at": str(r[5]), "error": r[6], "payload": r[7]} for r in cur.fetchall()]})
             return self._send(404, {"error": "not found"})
         except Exception as e: return self._send(500, {"error": str(e)})
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
         # Step 6 writes: user token only
-        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
+        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
             auth = self._auth_user()
             if not auth: return self._send(401, {"error": "unauthorized: user token required"})
             user_id, is_admin = auth
@@ -207,6 +209,38 @@ class H(BaseHTTPRequestHandler):
             try:
                 body = self._body() if path not in ("/assets/",) else {}
                 conn = _conn()
+                if path == "/media/fetch":
+                    # Import from link, v1 own-content only. Enqueue only —
+                    # the download runs in the worker, never in this handler.
+                    from app import media_fetch as mf
+                    brand_id = body.get("brand_id")
+                    url = body.get("url")
+                    fmt = body.get("format")
+                    if body.get("attest_own_content") is not True:
+                        return self._send(400, {"error": "attest_own_content must be true (own-content only in v1)"})
+                    if fmt not in ("audio", "video"):
+                        return self._send(400, {"error": "format must be 'audio' or 'video'"})
+                    if not brand_id or not url:
+                        return self._send(400, {"error": "brand_id and url are required"})
+                    try:
+                        platform, canonical = mf.validate_media_url(url)
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
+                    with conn.cursor() as cur:
+                        s6.set_user_context(cur, user_id, False)
+                        cur.execute("SELECT id FROM brands WHERE id=%s AND user_id=%s", (brand_id, user_id))
+                        if not cur.fetchone():
+                            return self._send(400, {"error": "brand not found or not owned by this user"})
+                        cur.execute("SELECT id FROM jobs WHERE user_id=%s AND kind='media_fetch' AND status IN ('queued','running') LIMIT 1", (user_id,))
+                        if cur.fetchone():
+                            return self._send(409, {"error": "a media fetch is already queued or running for this user"})
+                    conn.rollback()
+                    jid = queue.enqueue(conn, user_id, "media_fetch",
+                                        {"brand_id": str(brand_id), "url": canonical, "format": fmt,
+                                         "attest_own_content": True, "platform": platform,
+                                         "source_host": urlparse(canonical).hostname},
+                                        brand_id=str(brand_id), is_admin=False)
+                    return self._send(201, {"job_id": str(jid), "status": "queued", "format": fmt})
                 if path == "/assets":
                     out = s6.upload_asset(conn, get_storage(CONFIG), user_id, body["brand_id"], body["kind"], body["category"],
                                           body.get("source_origin"), body.get("production_method"), body["filename"],
