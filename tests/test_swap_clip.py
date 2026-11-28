@@ -30,15 +30,27 @@ FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
 
 
-def _gen_clip(path, duration=20, w=720, h=1280, with_audio=True):
-    """Generate a testsrc clip with a sine audio track."""
+def _gen_clip(path, duration=20, w=720, h=1280, with_audio=True, title=None):
+    """Generate a testsrc clip with a sine audio track. title= stamps
+    a source metadata tag, so tests can prove the export strips it."""
     cmd = [FFMPEG, "-y", "-v", "error",
            "-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate=30:duration={duration}",
            "-f", "lavfi", "-i", f"sine=frequency=440:duration={duration}",
            "-t", str(duration), "-c:v", "libx264", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-shortest", path]
+           "-c:a", "aac", "-shortest"]
+    if title is not None:
+        cmd += ["-metadata", f"title={title}"]
+    cmd += [path]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
     return path
+
+
+def _format_tags(path):
+    """Container-level metadata tags of a file (lowercased keys)."""
+    res = subprocess.run([FFPROBE, "-v", "error", "-show_entries",
+                          "format_tags", "-of", "json", path],
+                         capture_output=True, text=True, timeout=30)
+    return json.loads(res.stdout or "{}").get("format", {}).get("tags", {}) or {}
 
 
 def _probe(path):
@@ -238,17 +250,24 @@ class TestValidateClip(unittest.TestCase):
 class TestFFmpegSmoke(unittest.TestCase):
     def test_cut_short_vertical_with_audio(self):
         with tempfile.TemporaryDirectory() as tmp:
-            src = _gen_clip(os.path.join(tmp, "long.mp4"), duration=60, w=1280, h=720)
+            src = _gen_clip(os.path.join(tmp, "long.mp4"), duration=60, w=1280, h=720,
+                            title="SOURCE TITLE MUST NOT SURVIVE")
             out = os.path.join(tmp, "short.mp4")
             cc.cut_short(src, 10, 30, out)
             probed = _probe(out)
             self.assertEqual((probed["width"], probed["height"]), (720, 1280))
             self.assertTrue(probed["audio"])
             self.assertAlmostEqual(probed["duration"], 30, delta=1.0)
+            # Clean-metadata export: source metadata stripped, and a
+            # plain cut carries no AI label (it is not AI-generated).
+            tags = _format_tags(out)
+            self.assertNotIn("title", tags)
+            self.assertNotIn("comment", tags)
 
     def test_split_and_stitch_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
-            src = _gen_clip(os.path.join(tmp, "src.mp4"), duration=20)
+            src = _gen_clip(os.path.join(tmp, "src.mp4"), duration=20,
+                            title="SOURCE TITLE MUST NOT SURVIVE")
             chunks = sw.plan_chunks(20)
             self.assertEqual(len(chunks), 2)
             parts = sw.split_source(src, chunks, tmp)
@@ -258,14 +277,25 @@ class TestFFmpegSmoke(unittest.TestCase):
             probed = _probe(out)
             self.assertAlmostEqual(probed["duration"], 20, delta=1.0)
             self.assertTrue(probed["audio"])
+            # Clean-metadata export: source metadata stripped, AI label
+            # applied on the stored swap output.
+            tags = _format_tags(out)
+            self.assertNotIn("title", tags)
+            self.assertEqual(tags.get("comment"), sw.AI_LABEL_COMMENT)
 
-    def test_single_chunk_stitch_is_remux(self):
+    def test_single_chunk_stitch_reencodes_and_labels(self):
         with tempfile.TemporaryDirectory() as tmp:
-            src = _gen_clip(os.path.join(tmp, "src.mp4"), duration=8)
+            src = _gen_clip(os.path.join(tmp, "src.mp4"), duration=8,
+                            title="SOURCE TITLE MUST NOT SURVIVE")
             out = os.path.join(tmp, "one.mp4")
             sw.stitch_chunks([src], out)
             probed = _probe(out)
             self.assertAlmostEqual(probed["duration"], 8, delta=1.0)
+            # No remux: fresh re-encode, source metadata stripped,
+            # AI label applied — same as the multi-chunk path.
+            tags = _format_tags(out)
+            self.assertNotIn("title", tags)
+            self.assertEqual(tags.get("comment"), sw.AI_LABEL_COMMENT)
 
 
 if __name__ == "__main__":

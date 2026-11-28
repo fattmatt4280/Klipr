@@ -95,14 +95,20 @@ def build_clip_blueprint(asset_ids):
 
 def cut_short(src, start, duration, out_path, ffmpeg="ffmpeg"):
     """Cut one vertical 9:16 short: centre-crop to cover 720x1280,
-    30fps, libx264 / yuv420p, audio kept (aac), +faststart.
-    Input seeking (-ss before -i) is fast on long-form sources; cuts
-    land on the nearest seek point, which is fine for v1 — frame-exact
-    cuts are a later refinement, not a silent re-encode here."""
+    30fps, libx264 / yuv420p, audio kept (aac), +faststart. A fresh
+    re-encode with source metadata stripped (-map_metadata -1), so no
+    source metadata or provenance tags carry over into the stored
+    short. This is a plain cut, not an AI-generated export, so no
+    AI label is applied here (spec SS3's AI label covers swapped
+    exports only). Input seeking (-ss before -i) is fast on long-form
+    sources; cuts land on the nearest seek point, which is fine for
+    v1 — frame-exact cuts are a later refinement, not a silent
+    re-encode here."""
     cmd = [ffmpeg, "-y", "-v", "error", "-ss", str(start), "-t", str(duration),
            "-i", src, "-vf",
            f"scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=increase,"
            f"crop={OUT_WIDTH}:{OUT_HEIGHT},setsar=1,fps=30",
+           "-map_metadata", "-1",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
            "-movflags", "+faststart", out_path]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)

@@ -85,6 +85,12 @@ SIGNED_URL_TTL_SEC = 3600  # 1h; OpenRouter fetches at submit time
 SWAP_KINDS = ("character", "product")
 SWAP_LANES = ("ugc", "product", "viral")
 TERMINAL_STATUSES = ("completed", "failed", "cancelled", "expired")
+# Clean-metadata export (Matt's decided scope, 2026-11-28): every stored
+# swap output is a fresh re-encode with source metadata stripped and
+# this "AI-generated" metadata label applied (spec SS3 guardrails).
+# Labelling only — nothing here is meant to evade platform AI
+# detection.
+AI_LABEL_COMMENT = "AI-generated"
 _CHUNK_NAME_RE = re.compile(r"^chunk-\d+\.mp4$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-_]*$")
 
@@ -362,19 +368,30 @@ def split_source(src, chunks, tmpdir, ffmpeg="ffmpeg"):
 
 
 def stitch_chunks(chunk_paths, out_path, ffmpeg="ffmpeg"):
-    """Join edited chunks back into one mp4. Single chunk: remux only.
-    Multi-chunk: concat filter re-encode (libx264 / yuv420p + aac,
-    +faststart). Audio is kept only when every chunk has an audio
-    stream — FLUX preserves audio, so a missing stream means that
-    chunk's edit dropped it and video-only is the honest result."""
+    """Join edited chunks back into one mp4, always as a fresh
+    re-encode (libx264 / yuv420p + aac, +faststart) with source
+    metadata stripped (-map_metadata -1) and the "AI-generated"
+    metadata label applied (spec SS3 guardrails). A single chunk is
+    re-encoded too, never remuxed — the stored file must never carry
+    over the FLUX output's metadata. Audio is kept only when every
+    chunk has an audio stream — FLUX preserves audio, so a missing
+    stream means that chunk's edit dropped it and video-only is the
+    honest result."""
+    has_audio = all(probe_has_audio(p) for p in chunk_paths)
     if len(chunk_paths) == 1:
         cmd = [ffmpeg, "-y", "-v", "error", "-i", chunk_paths[0],
-               "-c", "copy", "-movflags", "+faststart", out_path]
+               "-map_metadata", "-1",
+               "-metadata", f"comment={AI_LABEL_COMMENT}",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        if has_audio:
+            cmd += ["-c:a", "aac"]
+        else:
+            cmd += ["-an"]
+        cmd += ["-movflags", "+faststart", out_path]
         res = _run(cmd, timeout=600)
         if res.returncode != 0 or not os.path.exists(out_path):
-            raise RuntimeError(f"ffmpeg remux failed: {(res.stderr or '').strip()[:300]}")
+            raise RuntimeError(f"ffmpeg stitch (single chunk) failed: {(res.stderr or '').strip()[:300]}")
         return out_path
-    has_audio = all(probe_has_audio(p) for p in chunk_paths)
     cmd = [ffmpeg, "-y", "-v", "error"]
     for p in chunk_paths:
         cmd += ["-i", p]
@@ -387,7 +404,9 @@ def stitch_chunks(chunk_paths, out_path, ffmpeg="ffmpeg"):
         filt = "".join(f"[{i}:v]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"
         cmd += ["-filter_complex", filt, "-map", "[v]", "-an",
                 "-c:v", "libx264", "-pix_fmt", "yuv420p"]
-    cmd += ["-movflags", "+faststart", out_path]
+    cmd += ["-map_metadata", "-1",
+            "-metadata", f"comment={AI_LABEL_COMMENT}",
+            "-movflags", "+faststart", out_path]
     res = _run(cmd, timeout=900)
     if res.returncode != 0 or not os.path.exists(out_path):
         raise RuntimeError(f"ffmpeg stitch failed: {(res.stderr or '').strip()[:300]}")

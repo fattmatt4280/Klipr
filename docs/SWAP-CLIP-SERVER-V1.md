@@ -120,7 +120,10 @@ deletes the staging dir when the job ends, so a finished job's URLs 404.
    never sent) → poll every 30s (30 min timeout) → download
    `GET /api/v1/videos/<id>/content?index=0`.
 6. Stitch chunks (concat filter re-encode; audio kept only when every chunk
-   has an audio stream; single chunk is a remux). Store as `finished_video`
+   has an audio stream; a single chunk is re-encoded too, never remuxed).
+   The stored output is a fresh re-encode with source metadata stripped
+   (`-map_metadata -1`) and an "AI-generated" metadata label applied
+   (spec SS3 guardrails). Store as `finished_video`
    + `renders` row + `asset_usage` + `asset_relationships` (`version_of`),
    exactly like effects v1. One fresh project per request
    (`recipe_name: "swap:<kind>:<lane>"`).
