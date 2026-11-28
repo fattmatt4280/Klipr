@@ -35,6 +35,19 @@ def run_once():
                 raise RuntimeError("render job missing project_id")
             out = s6.render_project(conn, get_storage(CONFIG), VideoAdapter(OpenRouterAdapter(CONFIG, CONFIG.crm_log_path)), user_id, pid)
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
+        elif kind == "ffmpeg_effect":
+            from app import effects as ef
+            from app.adapters import VideoAdapter
+            from app.storage import get_storage
+            out = ef.execute_effect_render(conn, get_storage(CONFIG),
+                                           VideoAdapter(OpenRouterAdapter(CONFIG, CONFIG.crm_log_path)),
+                                           user_id, payload, job_id=jid)
+            queue.set_result(conn, jid, {"render_id": out["render_id"], "project_id": out["project_id"],
+                                         "effect": out["effect"], "file_path": out["file_path"],
+                                         "asset_id": out["asset_id"], "duration_sec": out["duration_sec"]})
+            log_event(CONFIG.crm_log_path, "effects_done", user_id=str(user_id), job_id=str(jid),
+                      kind=kind, render_id=out["render_id"], effect=out["effect"])
+            log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         elif kind == "media_fetch":
             from app import media_fetch as mf
             from app.storage import get_storage

@@ -6,6 +6,8 @@ Step 6 (user token ONLY, never the admin token, never client-supplied user_id):
   POST /assets, POST /assets/<id>/activate, GET /assets,
   POST /projects, GET /projects, POST /projects/<id>/render, GET /renders,
   GET /renders/<id>/file (download the finished MP4, user token only),
+  POST /effects/render (Contabo FFmpeg effects v1: collage / glitch,
+  enqueues an ffmpeg_effect job; user token only),
   POST /media/fetch (import from link, own-content only, enqueues a
   media_fetch job; user token only, 60s / 100 MB caps),
   POST /external_posts, GET /external_posts,
@@ -200,7 +202,7 @@ class H(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         # Step 6 writes: user token only
-        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
+        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
             auth = self._auth_user()
             if not auth: return self._send(401, {"error": "unauthorized: user token required"})
             user_id, is_admin = auth
@@ -241,6 +243,50 @@ class H(BaseHTTPRequestHandler):
                                          "source_host": urlparse(canonical).hostname},
                                         brand_id=str(brand_id), is_admin=False)
                     return self._send(201, {"job_id": str(jid), "status": "queued", "format": fmt})
+                if path == "/effects/render":
+                    # Contabo FFmpeg effects v1. Enqueue only — ffmpeg runs
+                    # in the worker, never in this handler. One fresh project
+                    # per request (synthesized blueprint) so the render row
+                    # has a project_id and the freeze rule can never block
+                    # a re-run. Poll GET /jobs for the job payload, which
+                    # the worker merges render_id into on completion;
+                    # download via GET /renders/<render_id>/file.
+                    from app import effects as ef
+                    brand_id = body.get("brand_id")
+                    effect = body.get("effect")
+                    asset_ids = body.get("asset_ids")
+                    try:
+                        params = ef.validate_effect_request(effect, body.get("params"), asset_ids)
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
+                    if not brand_id:
+                        return self._send(400, {"error": "brand_id is required"})
+                    with conn.cursor() as cur:
+                        s6.set_user_context(cur, user_id, False)
+                        cur.execute("SELECT id FROM brands WHERE id=%s AND user_id=%s", (brand_id, user_id))
+                        if not cur.fetchone():
+                            return self._send(400, {"error": "brand not found or not owned by this user"})
+                        for aid in asset_ids:
+                            row = s6._check_asset_owner(cur, aid, user_id)
+                            if not row:
+                                return self._send(400, {"error": f"asset not found or not owned: {aid}"})
+                            if str(row[1]) != str(brand_id):
+                                return self._send(400, {"error": f"asset belongs to a different brand: {aid}"})
+                            if row[4] != "video_clip":
+                                return self._send(400, {"error": f"effects v1 only handles video_clip assets, got kind={row[4]} for asset {aid}"})
+                            if row[7] != "active":
+                                return self._send(400, {"error": f"asset is not active (status={row[7]}): {aid}"})
+                    conn.rollback()
+                    blueprint = ef.build_effect_blueprint(effect, params, asset_ids)
+                    proj = s6.create_project(conn, user_id, brand_id, blueprint, [str(a) for a in asset_ids])
+                    project_id = proj["project_id"]
+                    jid = queue.enqueue(conn, user_id, "ffmpeg_effect",
+                                        {"project_id": project_id, "effect": effect,
+                                         "params": params, "asset_ids": [str(a) for a in asset_ids],
+                                         "brand_id": str(brand_id)},
+                                        brand_id=str(brand_id), project_id=project_id, is_admin=False)
+                    return self._send(201, {"job_id": str(jid), "status": "queued",
+                                            "effect": effect, "project_id": project_id})
                 if path == "/assets":
                     out = s6.upload_asset(conn, get_storage(CONFIG), user_id, body["brand_id"], body["kind"], body["category"],
                                           body.get("source_origin"), body.get("production_method"), body["filename"],
