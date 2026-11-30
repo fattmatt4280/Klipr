@@ -392,30 +392,81 @@ def render_project(conn, storage, video_adapter, user_id, project_id):
             "duration_sec": sum(durations), "origin_composition": composition, "assets_rendered": len(active)}
 
 
-def record_external_post(conn, user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by="manual"):
+def _get_or_create_default_brand(cur, user_id):
+    """Earliest per-user "Default" brand row, created once if missing.
+
+    Mirrors the Default half of server._resolve_swap_brand (the /swap and
+    /clip brandless path): same lookup (earliest by created_at), same
+    INSERT, same name. Kept here so record_external_post can file a
+    brandless swap_ugc post without importing the HTTP layer — step6
+    must not import server (server imports step6). Runs inside the
+    caller's transaction; if the later INSERT fails and rolls back, the
+    row is simply recreated on the next call.
+    """
+    cur.execute("SELECT id FROM brands WHERE user_id=%s AND name=%s ORDER BY created_at ASC LIMIT 1",
+                (user_id, "Default"))
+    row = cur.fetchone()
+    if row:
+        return str(row[0])
+    cur.execute("INSERT INTO brands (user_id, name) VALUES (%s, %s) RETURNING id",
+                (user_id, "Default"))
+    return str(cur.fetchone()[0])
+
+
+ACQR_TAG_MAX_LEN = 200  # same cap as the voice field in swap.validate_swap_request
+
+
+def record_external_post(conn, user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by="manual",
+                         acqr_tag=None, source=None):
+    """Log a published post. acqr_tag (e.g. "acqr=ugc-...-fattmatt444") is
+    stored verbatim on the row when given; the column already exists in
+    the live DB (Supabase migration 20261128160107) and in db/schema.sql.
+
+    Brandless swap posts: when source == "swap_ugc" and no brand_id is
+    sent, the post is filed under the caller's per-user "Default" brand
+    (created once if missing, same as /swap) and the render check is
+    user-only — the render must belong to the caller, its brand does not
+    matter. Every other source still requires a brand the caller owns,
+    and the render must belong to that user/brand. A swap_ugc post whose
+    render belongs to someone else still fails.
+    """
     if platform not in ALLOWED_PLATFORMS:
         raise ValueError(f"invalid platform: {platform}")
     if posted_by not in ("manual", "muse", "api"):
         raise ValueError(f"invalid posted_by: {posted_by}")
     if not cta_keyword:
         raise ValueError("cta_keyword is required")
+    if acqr_tag is not None:
+        if not isinstance(acqr_tag, str):
+            raise ValueError("acqr_tag must be a string when given")
+        acqr_tag = acqr_tag.strip()
+        if not acqr_tag:
+            acqr_tag = None
+        elif len(acqr_tag) > ACQR_TAG_MAX_LEN:
+            raise ValueError(f"acqr_tag must be <= {ACQR_TAG_MAX_LEN} characters")
+    brandless_swap = (source == "swap_ugc" and not brand_id)
     with conn.cursor() as cur:
         set_user_context(cur, user_id, False)
+        if brandless_swap:
+            brand_id = _get_or_create_default_brand(cur, user_id)
         if not _check_brand(cur, brand_id, user_id):
             raise ValueError("brand not found or not owned by this user")
-        cur.execute("SELECT id FROM renders WHERE id=%s AND user_id=%s AND brand_id=%s", (render_id, user_id, brand_id))
+        if brandless_swap:
+            cur.execute("SELECT id FROM renders WHERE id=%s AND user_id=%s", (render_id, user_id))
+        else:
+            cur.execute("SELECT id FROM renders WHERE id=%s AND user_id=%s AND brand_id=%s", (render_id, user_id, brand_id))
         if not cur.fetchone():
             raise ValueError("render not found for this user/brand")
         try:
-            cur.execute("""INSERT INTO external_posts (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-                        (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by))
+            cur.execute("""INSERT INTO external_posts (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by, acqr_tag)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                        (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by, acqr_tag))
             out = cur.fetchone()
         except Exception as e:
             conn.rollback()
             raise ValueError(f"external_post failed (likely duplicate cta_keyword for this brand): {e}")
     conn.commit()
-    return {"external_post_id": str(out[0])}
+    return {"external_post_id": str(out[0]), "brand_id": str(brand_id), "acqr_tag": acqr_tag}
 
 
 def record_metric_snapshot(conn, user_id, external_post_id, **fields):

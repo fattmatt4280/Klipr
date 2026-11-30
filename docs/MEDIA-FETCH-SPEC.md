@@ -147,6 +147,15 @@ on a 404).
 - Max file size 100 MB; yt-dlp timeout 120 s; one fetch at a time
   per user (queue it, don't parallelise on the CPU box).
 - No cookies, no account login, no age-gated / private content.
+  Narrow exception (2026-11-30, Matt's call): YouTube bot-checks the
+  VPS IP ("Sign in to confirm you're not a bot") even with deno
+  installed, so for YouTube links ONLY, if a readable cookies file
+  exists at YTDLP_COOKIES_FILE (default /root/klipr/.youtube-cookies.txt),
+  yt-dlp gets --cookies <file> instead of --no-cookies, in both the
+  probe and the download. No file -> old behavior. Instagram / TikTok
+  never get the flag. The file is Matt's own YouTube session exported
+  from his browser; it expires and needs re-exporting. No other auth
+  (--cookies-from-browser, username/password, PO tokens) is used.
 
 ## Scope decision — Matt's call (not decided)
 

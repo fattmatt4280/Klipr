@@ -31,6 +31,15 @@ class Config:
     public_base_url: str = os.environ.get("KLIPR_PUBLIC_BASE_URL", "").rstrip("/")
     swap_signing_secret: str = os.environ.get("KLIPR_SWAP_SIGNING_SECRET", "")
     swap_staging_dir: str = os.environ.get("KLIPR_SWAP_STAGING_DIR", "swap-staging")
+    # Voice dub for swaps (app/dub.py): self-hosted Voicebox TTS
+    # (https://voicebox.dreamwebworkz.com, POST /speak, free) + local
+    # faster-whisper transcription ($0). VOICEBOX_SECRET is the Bearer
+    # token for the Voicebox service; without it a dub fails gracefully
+    # and the swap still completes. KLIPR_DUB_MODEL_DIR is the optional
+    # faster-whisper model cache dir (defaults to ~/.cache).
+    voicebox_url: str = os.environ.get("VOICEBOX_URL", "https://voicebox.dreamwebworkz.com")
+    voicebox_secret: str = os.environ.get("VOICEBOX_SECRET", "")
+    dub_model_dir: str = os.environ.get("KLIPR_DUB_MODEL_DIR", "") or None
     billing_enabled: bool = _bool(os.environ.get("KLIPR_BILLING_ENABLED"), False)
     crm_log_path: str = os.environ.get("KLIPR_CRM_LOG", "crm/events.jsonl")
     auth_token_file: str = os.environ.get("KLIPR_AUTH_TOKEN_FILE", ".klipr_admin_token")

@@ -130,6 +130,87 @@ class TestDownloadAndPrepare(unittest.TestCase):
                 mf.download_and_prepare("https://youtu.be/dQw4w9WgXcQ", "image", tmp)
 
 
+class TestYoutubeCookies(unittest.TestCase):
+    """YouTube-only cookies file: --cookies <file> replaces --no-cookies
+    in the probe and the download, only for YouTube, only when a readable
+    file exists. Everything else stays on --no-cookies."""
+
+    YT_URL = "https://youtu.be/dQw4w9WgXcQ"
+    IG_URL = "https://www.instagram.com/reel/Dd61iQoh4SN/"
+    TT_URL = "https://www.tiktok.com/@x/video/123"
+
+    def _download(self, url, fmt="audio", cookies_env=None):
+        """Run download_and_prepare with mocked _run. cookies_env is the
+        YTDLP_COOKIES_FILE value (None = env var unset). Returns the fake."""
+        fake = _FakeRun(probe_duration=30)
+        env = {} if cookies_env is None else {"YTDLP_COOKIES_FILE": cookies_env}
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch.object(mf, "_run", fake):
+                    mf.download_and_prepare(url, fmt, tmp)
+        return fake
+
+    @staticmethod
+    def _probe_and_download(fake):
+        probe = next(c for c in fake.calls if "--dump-json" in c)
+        download = next(c for c in fake.calls if "-o" in c)
+        return probe, download
+
+    def test_no_cookies_file_keeps_no_cookies(self):
+        fake = self._download(self.YT_URL, cookies_env="/tmp/definitely-not-here-12345.txt")
+        probe, download = self._probe_and_download(fake)
+        self.assertIn("--no-cookies", probe)
+        self.assertNotIn("--cookies", probe)
+        self.assertIn("--no-cookies", download)
+        self.assertNotIn("--cookies", download)
+
+    def test_env_unset_keeps_no_cookies(self):
+        fake = self._download(self.YT_URL)
+        probe, download = self._probe_and_download(fake)
+        self.assertIn("--no-cookies", probe)
+        self.assertNotIn("--cookies", probe)
+        self.assertIn("--no-cookies", download)
+        self.assertNotIn("--cookies", download)
+
+    def test_cookies_file_used_for_youtube_probe_and_download(self):
+        with tempfile.TemporaryDirectory() as cdir:
+            cookies = os.path.join(cdir, "cookies.txt")
+            Path(cookies).write_text("# Netscape HTTP Cookie File\n")
+            for fmt in ("audio", "video"):
+                fake = self._download(self.YT_URL, fmt=fmt, cookies_env=cookies)
+                probe, download = self._probe_and_download(fake)
+                self.assertIn("--cookies", probe)
+                self.assertIn(cookies, probe)
+                self.assertNotIn("--no-cookies", probe)
+                self.assertIn("--cookies", download)
+                self.assertIn(cookies, download)
+                self.assertNotIn("--no-cookies", download)
+
+    def test_cookies_file_ignored_for_instagram_and_tiktok(self):
+        with tempfile.TemporaryDirectory() as cdir:
+            cookies = os.path.join(cdir, "cookies.txt")
+            Path(cookies).write_text("# Netscape HTTP Cookie File\n")
+            for url in (self.IG_URL, self.TT_URL):
+                fake = self._download(url, fmt="video", cookies_env=cookies)
+                probe, download = self._probe_and_download(fake)
+                self.assertIn("--no-cookies", probe)
+                self.assertNotIn("--cookies", probe)
+                self.assertIn("--no-cookies", download)
+                self.assertNotIn("--cookies", download)
+
+    def test_unreadable_cookies_file_falls_back_to_no_cookies(self):
+        with tempfile.TemporaryDirectory() as cdir:
+            cookies = os.path.join(cdir, "cookies.txt")
+            Path(cookies).write_text("# Netscape HTTP Cookie File\n")
+            with mock.patch("os.access", return_value=False):
+                fake = self._download(self.YT_URL, cookies_env=cookies)
+        probe, download = self._probe_and_download(fake)
+        self.assertIn("--no-cookies", probe)
+        self.assertNotIn("--cookies", probe)
+        self.assertIn("--no-cookies", download)
+        self.assertNotIn("--cookies", download)
+
+
 class _FakeCursor:
     def __init__(self, fetch_returns):
         self.fetch_returns = list(fetch_returns)

@@ -9,6 +9,16 @@ v1 scope (own-content only):
   it and re-validates the URL server-side; the route's check is not trusted.
 - No cookies, no account login, no age-gated / private content.
   yt-dlp is invoked with --no-cookies and --no-playlist.
+  Narrow exception (added 2026-11-30, Matt's call): YouTube is
+  bot-checking the VPS IP ("Sign in to confirm you're not a bot")
+  even with deno installed, so for YouTube links ONLY, if a readable
+  cookies file exists at YTDLP_COOKIES_FILE (default
+  /root/klipr/.youtube-cookies.txt), yt-dlp gets --cookies <file>
+  instead of --no-cookies. No file -> exactly the old behavior.
+  Instagram / TikTok never get the cookies flag. The file's contents
+  are never read by this module and never logged — only the boolean
+  "cookies used" is logged. The file itself is Matt's to provide
+  (exported from his browser, SFTP'd to the VPS, chmod 600).
 - YouTube needs deno + an up-to-date yt-dlp, otherwise it 403s.
   IG/TikTok reels work with yt-dlp directly.
 
@@ -31,14 +41,22 @@ Provenance / enum note (read before changing these values):
   insert happens only after a successful download + probe).
 """
 import json
+import logging
 import os
 import re
 import subprocess
 from urllib.parse import urlparse, parse_qs
 
+logger = logging.getLogger(__name__)
+
 MAX_DURATION_SEC = 60
 MAX_FILE_BYTES = 100 * 1024 * 1024
 YTDLP_TIMEOUT_SEC = 120
+
+# YouTube cookies file for yt-dlp (see module docstring). Env is read
+# at call time, not import time, so tests / deploys can override it.
+YTDLP_COOKIES_ENV = "YTDLP_COOKIES_FILE"
+DEFAULT_YTDLP_COOKIES_FILE = "/root/klipr/.youtube-cookies.txt"
 
 # host -> platform label used for logging / description only.
 # NOT the assets.source_origin column (see module docstring).
@@ -108,6 +126,29 @@ def validate_media_url(url):
     return platform, url
 
 
+def _youtube_cookie_args(platform):
+    """yt-dlp cookie flags for one platform.
+
+    YouTube only, and only when a readable cookies file exists at the
+    configured path: ["--cookies", <path>]. Everything else — other
+    platforms, missing file, unreadable file — gets ["--no-cookies"].
+    The file's contents are never read and never logged; only the
+    boolean is logged. Never crashes: any filesystem surprise falls
+    back to --no-cookies.
+    """
+    if platform != "youtube":
+        return ["--no-cookies"]
+    path = os.environ.get(YTDLP_COOKIES_ENV) or DEFAULT_YTDLP_COOKIES_FILE
+    try:
+        usable = bool(path) and os.path.isfile(path) and os.access(path, os.R_OK)
+    except OSError:
+        usable = False
+    logger.debug("yt-dlp youtube cookies used: %s", usable)
+    if usable:
+        return ["--cookies", path]
+    return ["--no-cookies"]
+
+
 def _run(cmd, timeout=YTDLP_TIMEOUT_SEC):
     """Run a subprocess with a timeout. No shell, no cookies, no secrets."""
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -115,7 +156,8 @@ def _run(cmd, timeout=YTDLP_TIMEOUT_SEC):
 
 def _probe_with_ytdlp(url, ytdlp="yt-dlp"):
     """Metadata probe only (no download). Returns the yt-dlp info dict."""
-    res = _run([ytdlp, "--dump-json", "--no-playlist", "--no-cookies",
+    platform, _ = validate_media_url(url)
+    res = _run([ytdlp, "--dump-json", "--no-playlist", *_youtube_cookie_args(platform),
                 "--no-warnings", "--socket-timeout", "30",
                 "--skip-download", url])
     if res.returncode != 0:
@@ -175,14 +217,14 @@ def download_and_prepare(url, fmt, workdir, ytdlp="yt-dlp", ffmpeg="ffmpeg", ffp
     if fmt == "audio":
         cmd = [ytdlp, "-f", "ba[ext=m4a]/ba/b", "--extract-audio",
                "--audio-format", "mp3", "--audio-quality", "0",
-               "--no-playlist", "--no-cookies", "--no-warnings",
+               "--no-playlist", *_youtube_cookie_args(platform), "--no-warnings",
                "--restrict-filenames", "--max-filesize", "100M",
                "--socket-timeout", "30", "-o", base + ".%(ext)s", canonical]
         ext, mime = "mp3", "audio/mpeg"
     else:
         cmd = [ytdlp, "-f", "bv*[ext=mp4][height<=1080]+ba[ext=m4a]/b[ext=mp4]/b",
                "--remux-video", "mp4",
-               "--no-playlist", "--no-cookies", "--no-warnings",
+               "--no-playlist", *_youtube_cookie_args(platform), "--no-warnings",
                "--restrict-filenames", "--max-filesize", "100M",
                "--socket-timeout", "30", "-o", base + ".%(ext)s", canonical]
         ext, mime = "mp4", "video/mp4"

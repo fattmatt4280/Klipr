@@ -118,11 +118,14 @@ def build_edit_prompt(kind, character=None, product=None):
 
 
 def validate_swap_request(kind, lane, asset_id=None, source_url=None,
-                          character=None, product=None, edit_prompt=None):
+                          character=None, product=None, edit_prompt=None,
+                          voice=None):
     """Validate a /swap body. Returns a cleaned payload dict (no brand/
     project — the route adds those). Raises ValueError on anything out
     of v1 scope. The worker re-runs this server-side; the route's check
-    is not trusted."""
+    is not trusted. voice, when given, is recorded on the job payload
+    and drives the post-swap voice dub (app/dub.py) — the swap keeps the
+    source audio, and the dub is a second, additional output."""
     if kind not in SWAP_KINDS:
         raise ValueError(f"kind must be one of {', '.join(SWAP_KINDS)}, got {kind!r}")
     if lane not in SWAP_LANES:
@@ -152,6 +155,11 @@ def validate_swap_request(kind, lane, asset_id=None, source_url=None,
             raise ValueError("edit_prompt must be a non-empty string when given")
         if len(edit_prompt) > 2000:
             raise ValueError("edit_prompt must be <= 2000 characters")
+    if voice is not None:
+        if not isinstance(voice, str) or not voice.strip():
+            raise ValueError("voice must be a non-empty string when given")
+        if len(voice) > 200:
+            raise ValueError("voice must be <= 200 characters")
     cleaned = {"kind": kind, "lane": lane,
                "edit_prompt": (edit_prompt.strip() if edit_prompt else
                                build_edit_prompt(kind, character, product))}
@@ -163,6 +171,8 @@ def validate_swap_request(kind, lane, asset_id=None, source_url=None,
         cleaned["character"] = str(character).strip()
     if product:
         cleaned["product"] = str(product).strip()
+    if voice:
+        cleaned["voice"] = voice.strip()
     return cleaned
 
 
@@ -534,7 +544,8 @@ def execute_swap(conn, storage, user_id, payload, job_id=None, config=None):
         payload.get("kind"), payload.get("lane"),
         asset_id=payload.get("asset_id"), source_url=payload.get("source_url"),
         character=payload.get("character"), product=payload.get("product"),
-        edit_prompt=payload.get("edit_prompt"))
+        edit_prompt=payload.get("edit_prompt"),
+        voice=payload.get("voice"))
     project_id = str(payload.get("project_id") or "")
     brand_id = str(payload.get("brand_id") or "")
     if not project_id:
@@ -656,6 +667,18 @@ def execute_swap(conn, storage, user_id, payload, job_id=None, config=None):
             cur.execute("UPDATE renders SET origin_composition=%s::jsonb WHERE id=%s",
                         (json.dumps(composition), render_id))
         conn.commit()
+        # Voice dub (app/dub.py): optional, post-swap, never destructive.
+        # The original-audio video above is already stored + committed,
+        # so a dub failure can never lose the swap — it is recorded on
+        # the job result and the original stands.
+        dub = None
+        voice = cleaned.get("voice")
+        if voice:
+            from app import dub as dub_mod
+            dub = dub_mod.attempt_dub(
+                conn, storage, user_id, brand_id, project_id,
+                finished_asset_id, rel_path, voice, config,
+                duration_sec=final_duration)
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
     log_event(config.crm_log_path, "swap_done", user_id=user_id, job_id=job_id,
@@ -663,9 +686,16 @@ def execute_swap(conn, storage, user_id, payload, job_id=None, config=None):
               render_id=render_id, chunks=len(chunks),
               duration_sec=round(final_duration, 2),
               estimated_usd=round(FLUX_COST_USD_PER_SEC * final_duration, 2))
+    if dub is not None:
+        log_event(config.crm_log_path, "swap_dub", user_id=user_id, job_id=job_id,
+                  kind=cleaned["kind"], lane=cleaned["lane"],
+                  dub_status=dub.get("status"), voice=voice,
+                  dub_asset_id=dub.get("asset_id"),
+                  dub_error=dub.get("error"))
     return {"render_id": render_id, "project_id": project_id,
             "kind": cleaned["kind"], "lane": cleaned["lane"],
             "file_path": rel_path, "asset_id": finished_asset_id,
             "duration_sec": round(final_duration, 2),
             "chunks": len(chunks), "source_asset_id": source_asset_id,
+            "dub": dub,
             "origin_composition": composition}

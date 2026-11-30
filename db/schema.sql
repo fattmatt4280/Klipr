@@ -292,6 +292,7 @@ CREATE TABLE IF NOT EXISTS external_posts (
   render_id uuid NOT NULL REFERENCES renders(id) ON DELETE RESTRICT,
   platform text NOT NULL CHECK (platform IN ('instagram','tiktok','youtube','facebook')),
   platform_post_id text NOT NULL, cta_keyword text NOT NULL,
+  acqr_tag text, -- ACQR attribution tag, e.g. "acqr=ugc-...-fattmatt444" (added live via Supabase migration 20261128160107; stored verbatim, no format enforced server-side)
   posted_at timestamptz NOT NULL DEFAULT now(),
   posted_by text NOT NULL CHECK (posted_by IN ('manual','muse','api')),
   created_at timestamptz NOT NULL DEFAULT now(),

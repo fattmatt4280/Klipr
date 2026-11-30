@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.config import CONFIG
 from app.adapters import OpenRouterAdapter, VisionAdapter
 from app.crm import log_event
+from app.storage import get_storage
 import app.queue as queue
 
 def get_conn():
@@ -28,7 +29,6 @@ def run_once():
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         elif kind in ("render", "render_photo_motion"):
             from app.adapters import VideoAdapter
-            from app.storage import get_storage
             from app import step6 as s6
             pid = payload.get("project_id") or project_id
             if not pid:
@@ -38,7 +38,6 @@ def run_once():
         elif kind == "ffmpeg_effect":
             from app import effects as ef
             from app.adapters import VideoAdapter
-            from app.storage import get_storage
             out = ef.execute_effect_render(conn, get_storage(CONFIG),
                                            VideoAdapter(OpenRouterAdapter(CONFIG, CONFIG.crm_log_path)),
                                            user_id, payload, job_id=jid)
@@ -50,7 +49,6 @@ def run_once():
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         elif kind == "media_fetch":
             from app import media_fetch as mf
-            from app.storage import get_storage
             out = mf.execute_media_fetch(conn, get_storage(CONFIG), user_id, payload, job_id=jid)
             queue.set_result(conn, jid, {"asset_id": out["asset_id"], "source_url": out["source_url"],
                                          "platform": out["platform"], "uploader": out.get("uploader"),
@@ -66,6 +64,7 @@ def run_once():
                                          "kind": out["kind"], "lane": out["lane"],
                                          "file_path": out["file_path"], "asset_id": out["asset_id"],
                                          "duration_sec": out["duration_sec"], "chunks": out["chunks"],
+                                         "dub": out.get("dub"),
                                          "source_asset_id": out["source_asset_id"]})
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         elif kind == "clip_cut":

@@ -31,7 +31,7 @@ Worker must run separately on the same server (app/worker.py) — this server
 enqueues jobs, it does not execute them inline.
 Usage: KLIPR_DATABASE_URL=... KLIPR_USER_TOKEN_FILE=... python3 -m app.server --port 8890
 """
-import argparse, json, os, sys
+import argparse, json, os, sys, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -57,6 +57,71 @@ def _conn():
     import psycopg2
     if not CONFIG.database_url: raise RuntimeError("KLIPR_DATABASE_URL not set")
     return psycopg2.connect(CONFIG.database_url)
+
+def _upsert_brand_on_first_use(conn, brand_id, user_id, brand_name):
+    """Create a Studio-created brand in the server's brands table on first
+    use, so /media/fetch and /effects/render accept brand ids the app
+    created in Supabase (2026-11-28 brand-not-found fix). /swap and /clip
+    no longer use this helper — they resolve via _resolve_swap_brand
+    (2026-11-28: brand requirement ditched from the swap path entirely).
+    Runs in its own committed transaction BEFORE the ownership check — the
+    check block ends in conn.rollback(), which would discard an upsert done
+    inside it. Only runs when brand_name is a non-empty string; never
+    invents a name. ON CONFLICT (id) DO NOTHING leaves another user's row
+    untouched, so the ownership check still 400s for a foreign brand id.
+    set_user_context is required inside this transaction: the brands RLS
+    WITH CHECK policy requires user_id = app_user_id()."""
+    if not isinstance(brand_name, str) or not brand_name.strip():
+        return
+    with conn.cursor() as cur:
+        s6.set_user_context(cur, user_id, False)
+        cur.execute(
+            "INSERT INTO brands (id, user_id, name) VALUES (%s, %s, %s) "
+            "ON CONFLICT (id) DO NOTHING",
+            (brand_id, user_id, brand_name.strip()))
+    conn.commit()
+
+DEFAULT_SWAP_BRAND_NAME = "Default"
+
+def _resolve_swap_brand(conn, user_id, brand_id):
+    """Pick the brand a /swap or /clip job files under. Brand is filing
+    only in these lanes — the caller never has to send one (2026-11-28:
+    Matt asked to ditch the brand/owner requirement from the swap path
+    entirely). A sent brand_id is used when it names a brand this user
+    owns (backward compatible); missing, empty, malformed, unknown, or
+    another user's all fall back to a per-user "Default" brand row,
+    created once on first use. The row is server-side only: it never
+    appears in any app picker (pickers read Supabase studio_brands) or
+    in any error text. user_id, from the token, remains the only
+    ownership boundary — every row the job touches is scoped to this
+    user, so nothing cross-user becomes possible. No migration: plain
+    SELECT-first + INSERT, in its own committed transaction like
+    _upsert_brand_on_first_use (the handler's conn.rollback() after the
+    check block would discard an uncommitted insert). A concurrent
+    duplicate insert is harmless — no unique constraint on
+    (user_id, name), both rows belong to this user, and the next lookup
+    takes the earliest."""
+    try:
+        brand_uuid = str(uuid.UUID(str(brand_id))) if brand_id else None
+    except (ValueError, AttributeError, TypeError):
+        brand_uuid = None
+    with conn.cursor() as cur:
+        s6.set_user_context(cur, user_id, False)
+        if brand_uuid:
+            cur.execute("SELECT id FROM brands WHERE id=%s AND user_id=%s", (brand_uuid, user_id))
+            row = cur.fetchone()
+            if row:
+                return str(row[0])
+        cur.execute("SELECT id FROM brands WHERE user_id=%s AND name=%s ORDER BY created_at ASC LIMIT 1",
+                    (user_id, DEFAULT_SWAP_BRAND_NAME))
+        row = cur.fetchone()
+        if row:
+            return str(row[0])
+        cur.execute("INSERT INTO brands (user_id, name) VALUES (%s, %s) RETURNING id",
+                    (user_id, DEFAULT_SWAP_BRAND_NAME))
+        bid = str(cur.fetchone()[0])
+    conn.commit()
+    return bid
 
 class H(BaseHTTPRequestHandler):
     def _cors(self):
@@ -189,8 +254,8 @@ class H(BaseHTTPRequestHandler):
                         cur.execute("SELECT id, project_id, brand_id, asset_id, origin_composition, file_path FROM renders WHERE user_id=%s ORDER BY created_at DESC LIMIT 50", (user_id,))
                         return self._send(200, {"renders": [{"id": str(r[0]), "project_id": str(r[1]), "brand_id": str(r[2]), "asset_id": str(r[3]), "origin_composition": r[4], "file_path": r[5]} for r in cur.fetchall()]})
                     if path == "/external_posts":
-                        cur.execute("SELECT id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_at, posted_by FROM external_posts WHERE user_id=%s ORDER BY posted_at DESC LIMIT 50", (user_id,))
-                        return self._send(200, {"external_posts": [{"id": str(r[0]), "brand_id": str(r[1]), "render_id": str(r[2]), "platform": r[3], "platform_post_id": r[4], "cta_keyword": r[5], "posted_at": str(r[6]), "posted_by": r[7]} for r in cur.fetchall()]})
+                        cur.execute("SELECT id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_at, posted_by, acqr_tag FROM external_posts WHERE user_id=%s ORDER BY posted_at DESC LIMIT 50", (user_id,))
+                        return self._send(200, {"external_posts": [{"id": str(r[0]), "brand_id": str(r[1]), "render_id": str(r[2]), "platform": r[3], "platform_post_id": r[4], "cta_keyword": r[5], "posted_at": str(r[6]), "posted_by": r[7], "acqr_tag": r[8]} for r in cur.fetchall()]})
                     if path == "/weekly_report":
                         brand_id = (qs.get("brand_id") or [None])[0]
                         if not brand_id: return self._send(400, {"error": "brand_id query param required"})
@@ -259,6 +324,7 @@ class H(BaseHTTPRequestHandler):
                         platform, canonical = mf.validate_media_url(url)
                     except ValueError as e:
                         return self._send(400, {"error": str(e)})
+                    _upsert_brand_on_first_use(conn, brand_id, user_id, body.get("brand_name"))
                     with conn.cursor() as cur:
                         s6.set_user_context(cur, user_id, False)
                         cur.execute("SELECT id FROM brands WHERE id=%s AND user_id=%s", (brand_id, user_id))
@@ -292,6 +358,7 @@ class H(BaseHTTPRequestHandler):
                         return self._send(400, {"error": str(e)})
                     if not brand_id:
                         return self._send(400, {"error": "brand_id is required"})
+                    _upsert_brand_on_first_use(conn, brand_id, user_id, body.get("brand_name"))
                     with conn.cursor() as cur:
                         s6.set_user_context(cur, user_id, False)
                         cur.execute("SELECT id FROM brands WHERE id=%s AND user_id=%s", (brand_id, user_id))
@@ -335,34 +402,39 @@ class H(BaseHTTPRequestHandler):
                     # (Matt 2026-11-28: third-party clips ARE the model
                     # for swap; the swap is the transformation).
                     from app import swap as sw
-                    brand_id = body.get("brand_id")
                     try:
                         cleaned = sw.validate_swap_request(
                             body.get("kind"), body.get("lane"),
                             asset_id=body.get("asset_id"), source_url=body.get("source_url"),
                             character=body.get("character"), product=body.get("product"),
-                            edit_prompt=body.get("edit_prompt"))
+                            edit_prompt=body.get("edit_prompt"),
+                            voice=body.get("voice"))
                     except ValueError as e:
                         return self._send(400, {"error": str(e)})
-                    if not brand_id:
-                        return self._send(400, {"error": "brand_id is required"})
                     asset_ids = [cleaned["asset_id"]] if cleaned.get("asset_id") else []
+                    # No brand requirement in this lane (2026-11-28: Matt —
+                    # ditch the brand/owner wall from the swap path). The
+                    # only ownership boundary is user_id, from the token:
+                    # every row below is scoped to this user. brand_id is
+                    # filing only: a library source asset files under its
+                    # own brand; anything else files under the caller's
+                    # owned brand when one was sent, else the per-user
+                    # "Default" brand from _resolve_swap_brand. Nothing
+                    # about brands is user-visible here.
+                    asset_brand_id = None
                     with conn.cursor() as cur:
                         s6.set_user_context(cur, user_id, False)
-                        cur.execute("SELECT id FROM brands WHERE id=%s AND user_id=%s", (brand_id, user_id))
-                        if not cur.fetchone():
-                            return self._send(400, {"error": "brand not found or not owned by this user"})
                         for aid in asset_ids:
                             row = s6._check_asset_owner(cur, aid, user_id)
                             if not row:
                                 return self._send(400, {"error": f"asset not found or not owned: {aid}"})
-                            if str(row[1]) != str(brand_id):
-                                return self._send(400, {"error": f"asset belongs to a different brand: {aid}"})
                             if row[2] != "video_clip":
                                 return self._send(400, {"error": f"swap needs a video_clip source asset, got kind={row[2]} for asset {aid}"})
                             if row[7] != "active":
                                 return self._send(400, {"error": f"asset is not active (status={row[7]}): {aid}"})
+                            asset_brand_id = str(row[1])
                     conn.rollback()
+                    brand_id = asset_brand_id or _resolve_swap_brand(conn, user_id, body.get("brand_id"))
                     blueprint = sw.build_swap_blueprint(cleaned["kind"], cleaned["lane"], asset_ids)
                     proj = s6.create_project(conn, user_id, brand_id, blueprint, asset_ids)
                     project_id = proj["project_id"]
@@ -386,13 +458,10 @@ class H(BaseHTTPRequestHandler):
                     # supplied by the caller (app or user). No
                     # transcription / scoring pipeline is invented here.
                     from app import clipcut as cc
-                    brand_id = body.get("brand_id")
                     try:
                         moments = cc.validate_clip_request(body.get("moments"))
                     except ValueError as e:
                         return self._send(400, {"error": str(e)})
-                    if not brand_id:
-                        return self._send(400, {"error": "brand_id is required"})
                     asset_id = body.get("asset_id")
                     source_url = body.get("source_url")
                     if bool(asset_id) == bool(source_url):
@@ -403,22 +472,25 @@ class H(BaseHTTPRequestHandler):
                         if _p.scheme not in ("http", "https") or not _p.hostname:
                             return self._send(400, {"error": "source_url must be an http(s) URL"})
                     asset_ids = [asset_id] if asset_id else []
+                    # No brand requirement in this lane either — same rule
+                    # as /swap (see its comment): user_id from the token
+                    # is the only ownership boundary; brand_id is filing
+                    # only, resolved from the source asset or
+                    # _resolve_swap_brand.
+                    asset_brand_id = None
                     with conn.cursor() as cur:
                         s6.set_user_context(cur, user_id, False)
-                        cur.execute("SELECT id FROM brands WHERE id=%s AND user_id=%s", (brand_id, user_id))
-                        if not cur.fetchone():
-                            return self._send(400, {"error": "brand not found or not owned by this user"})
                         for aid in asset_ids:
                             row = s6._check_asset_owner(cur, aid, user_id)
                             if not row:
                                 return self._send(400, {"error": f"asset not found or not owned: {aid}"})
-                            if str(row[1]) != str(brand_id):
-                                return self._send(400, {"error": f"asset belongs to a different brand: {aid}"})
                             if row[2] != "video_clip":
                                 return self._send(400, {"error": f"clip_cut needs a video_clip source asset, got kind={row[2]} for asset {aid}"})
                             if row[7] != "active":
                                 return self._send(400, {"error": f"asset is not active (status={row[7]}): {aid}"})
+                            asset_brand_id = str(row[1])
                     conn.rollback()
+                    brand_id = asset_brand_id or _resolve_swap_brand(conn, user_id, body.get("brand_id"))
                     blueprint = cc.build_clip_blueprint(asset_ids)
                     proj = s6.create_project(conn, user_id, brand_id, blueprint, asset_ids)
                     project_id = proj["project_id"]
@@ -464,8 +536,9 @@ class H(BaseHTTPRequestHandler):
                                         brand_id=str(row[0]), project_id=project_id, is_admin=False)
                     return self._send(201, {"job_id": str(jid), "status": "queued", "project_id": project_id})
                 if path == "/external_posts":
-                    out = s6.record_external_post(conn, user_id, body["brand_id"], body["render_id"], body["platform"],
-                                                  body["platform_post_id"], body["cta_keyword"], body.get("posted_by", "manual"))
+                    out = s6.record_external_post(conn, user_id, body.get("brand_id"), body["render_id"], body["platform"],
+                                                  body["platform_post_id"], body["cta_keyword"], body.get("posted_by", "manual"),
+                                                  acqr_tag=body.get("acqr_tag"), source=body.get("source"))
                     return self._send(201, out)
                 if path == "/metric_snapshots":
                     out = s6.record_metric_snapshot(conn, user_id, body["external_post_id"], **{k: v for k, v in body.items() if k != "external_post_id"})

@@ -2,3 +2,7 @@
 # Python 3.12, stdlib only except psycopg2 for Postgres.
 # ffmpeg is a system binary, not a pip package - install via apt on the host.
 psycopg2-binary>=2.9.9
+# Voice dub for swaps (app/dub.py): local CPU transcription, $0.
+# faster-whisper pulls the "base" model (~150MB) from Hugging Face on
+# first dub and caches it (KLIPR_DUB_MODEL_DIR or ~/.cache).
+faster-whisper>=1.0.0
