@@ -293,10 +293,34 @@ CREATE TABLE IF NOT EXISTS external_posts (
   platform text NOT NULL CHECK (platform IN ('instagram','tiktok','youtube','facebook')),
   platform_post_id text NOT NULL, cta_keyword text NOT NULL,
   acqr_tag text, -- ACQR attribution tag, e.g. "acqr=ugc-...-fattmatt444" (added live via Supabase migration 20261128160107; stored verbatim, no format enforced server-side)
+  ads_only boolean NOT NULL DEFAULT false, -- Shop Flow v1: true when the post went out as Ads Only (never for a draft — the Ads Only gate blocks that path)
+  flip boolean NOT NULL DEFAULT false, -- Shop Flow v1: true when the posted video was horizontally flipped at posting time
   posted_at timestamptz NOT NULL DEFAULT now(),
   posted_by text NOT NULL CHECK (posted_by IN ('manual','muse','api')),
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (brand_id, cta_keyword)
+);
+-- TikTok Upload/draft connections (Shop Flow v1, 2026-11-30): one row
+-- per user, VPS only. Tokens are NEVER readable from the browser: RLS
+-- is enabled with the same owner_or_admin policy as the other tables,
+-- and the Supabase / Lovable client can never satisfy it, because it
+-- never sets app.current_user_id — only the VPS server (which sets the
+-- GUC per request) and the worker (admin context) can read these rows.
+-- Access tokens live ~24h; refresh tokens rotate on every refresh
+-- (~365d) and the old value stops working the moment a new one is
+-- issued, so the worker must store the rotated value (see
+-- app/tiktok_draft.py save_connection).
+CREATE TABLE IF NOT EXISTS tiktok_connections (
+  user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  open_id text,
+  display_name text,
+  access_token text,
+  refresh_token text,
+  access_expires_at timestamptz,
+  refresh_expires_at timestamptz,
+  scope text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
 );
 -- metric_snapshots: manual entry for now, API pulls later. Snapshots at roughly 1h, 24h, 72h, 7d.
 CREATE TABLE IF NOT EXISTS metric_snapshots (
@@ -325,6 +349,7 @@ CREATE TABLE IF NOT EXISTS inquiries (
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE brands ENABLE ROW LEVEL SECURITY;
 ALTER TABLE social_connections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tiktok_connections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE memories ENABLE ROW LEVEL SECURITY;
 ALTER TABLE style_profile_rules ENABLE ROW LEVEL SECURITY;
 ALTER TABLE threads ENABLE ROW LEVEL SECURITY;
@@ -356,7 +381,7 @@ ALTER TABLE inquiries ENABLE ROW LEVEL SECURITY;
 -- Policies: admin sees all; owner sees own rows. Tables without user_id are handled below.
 -- Drop-if-exists first so re-applying this file is idempotent for policies.
 DO $$ DECLARE t text; BEGIN
-  FOR t IN SELECT unnest(ARRAY['brands','social_connections','memories','style_profile_rules','threads','briefs','consent_records','avatars','voices','assets','projects','renders','feedback','posts','subscriptions','credit_ledger','jobs']) LOOP
+  FOR t IN SELECT unnest(ARRAY['brands','social_connections','tiktok_connections','memories','style_profile_rules','threads','briefs','consent_records','avatars','voices','assets','projects','renders','feedback','posts','subscriptions','credit_ledger','jobs']) LOOP
     EXECUTE format('DROP POLICY IF EXISTS owner_or_admin ON %I', t);
     EXECUTE format('CREATE POLICY owner_or_admin ON %I USING (app_is_admin() OR user_id = app_user_id()) WITH CHECK (app_is_admin() OR user_id = app_user_id())', t);
   END LOOP;

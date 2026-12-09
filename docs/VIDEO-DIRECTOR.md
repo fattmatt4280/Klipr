@@ -1,4 +1,10 @@
-# Video Generation Director — spec v0.1 (draft for Matt, 2026-11-26)
+# Pain Point Director — spec v0.1 (draft for Matt, 2026-11-26)
+
+> Relabeled 2026-11-30: this is the original Klipr Director, now
+> **Pain Point Director**. The new sub-director for sequels /
+> mini-drama is **Story Director** — see
+> `~/workspace/klipr/docs/VIDEO-DIRECTOR-STORY.md`. Nothing in this
+> spec changed except the label.
 
 A dedicated director, not a prompt. It does the deep research first,
 then writes a real ad script from real data, then directs the shoot /

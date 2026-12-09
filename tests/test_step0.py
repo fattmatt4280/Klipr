@@ -29,14 +29,18 @@ EXPECTED_1A_LITE_TABLES = [
     "external_posts", "metric_snapshots", "inquiries",
 ]
 
+# TikTok Upload/draft (Shop Flow v1, 2026-11-30): one row per user, VPS only.
+EXPECTED_TIKTOK_TABLES = ["tiktok_connections"]
+
 
 class TestSchemaFile(unittest.TestCase):
     def test_schema_file_exists_and_has_29_tables(self):
         # Merged 2026-11-04 after 1A-LITE spec approval: 23 Phase 0 + 6 1A-LITE.
+        # 2026-11-30: +1 TikTok draft table (tiktok_connections) = 30.
         schema = (ROOT / "db" / "schema.sql").read_text()
         tables = re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", schema)
-        self.assertEqual(len(tables), 29, f"expected 29 tables, got {tables}")
-        for name in EXPECTED_PHASE0_TABLES + EXPECTED_1A_LITE_TABLES:
+        self.assertEqual(len(tables), 30, f"expected 30 tables, got {tables}")
+        for name in EXPECTED_PHASE0_TABLES + EXPECTED_1A_LITE_TABLES + EXPECTED_TIKTOK_TABLES:
             self.assertIn(name, tables, f"missing table {name}")
 
     def test_1a_lite_tables_applied(self):

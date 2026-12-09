@@ -417,10 +417,19 @@ ACQR_TAG_MAX_LEN = 200  # same cap as the voice field in swap.validate_swap_requ
 
 
 def record_external_post(conn, user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by="manual",
-                         acqr_tag=None, source=None):
+                         acqr_tag=None, source=None, flip=False, ads_only=False):
     """Log a published post. acqr_tag (e.g. "acqr=ugc-...-fattmatt444") is
     stored verbatim on the row when given; the column already exists in
     the live DB (Supabase migration 20261128160107) and in db/schema.sql.
+
+    flip / ads_only (Shop Flow v1, TikTok draft worker): flip records
+    whether the posted video was horizontally flipped at posting time;
+    ads_only records whether it went out as Ads Only (always False for
+    a draft — the Ads Only gate blocks that path, and a draft can never
+    set Ads Only). Both columns were added by migration
+    db/migrations/20261130_tiktok_draft.sql; the INSERT lists them
+    after acqr_tag, so older fakes/tests that index columns 0-8 are
+    unaffected.
 
     Brandless swap posts: when source == "swap_ugc" and no brand_id is
     sent, the post is filed under the caller's per-user "Default" brand
@@ -444,6 +453,8 @@ def record_external_post(conn, user_id, brand_id, render_id, platform, platform_
             acqr_tag = None
         elif len(acqr_tag) > ACQR_TAG_MAX_LEN:
             raise ValueError(f"acqr_tag must be <= {ACQR_TAG_MAX_LEN} characters")
+    if not isinstance(flip, bool) or not isinstance(ads_only, bool):
+        raise ValueError("flip and ads_only must be booleans when given")
     brandless_swap = (source == "swap_ugc" and not brand_id)
     with conn.cursor() as cur:
         set_user_context(cur, user_id, False)
@@ -458,15 +469,16 @@ def record_external_post(conn, user_id, brand_id, render_id, platform, platform_
         if not cur.fetchone():
             raise ValueError("render not found for this user/brand")
         try:
-            cur.execute("""INSERT INTO external_posts (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by, acqr_tag)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-                        (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by, acqr_tag))
+            cur.execute("""INSERT INTO external_posts (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by, acqr_tag, ads_only, flip)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                        (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by, acqr_tag, ads_only, flip))
             out = cur.fetchone()
         except Exception as e:
             conn.rollback()
             raise ValueError(f"external_post failed (likely duplicate cta_keyword for this brand): {e}")
     conn.commit()
-    return {"external_post_id": str(out[0]), "brand_id": str(brand_id), "acqr_tag": acqr_tag}
+    return {"external_post_id": str(out[0]), "brand_id": str(brand_id), "acqr_tag": acqr_tag,
+            "ads_only": ads_only, "flip": flip}
 
 
 def record_metric_snapshot(conn, user_id, external_post_id, **fields):

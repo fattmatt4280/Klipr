@@ -128,10 +128,13 @@ class H(BaseHTTPRequestHandler):
         o = _allowed_origin(self.headers.get("Origin"))
         if o: self.send_header("Access-Control-Allow-Origin", o)
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
     def _send(self, code, obj):
         b = json.dumps(obj, default=str).encode()
         self.send_response(code); self._cors(); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def _send_html(self, code, html):
+        b = html.encode()
+        self.send_response(code); self._cors(); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def _token(self):
         return (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
     def _auth_user(self):
@@ -189,6 +192,59 @@ class H(BaseHTTPRequestHandler):
             if not _os.path.exists(full):
                 return self._send(404, {"error": "swap source chunk not found (job may have finished)"})
             return self._send_inline_file(full, "video/mp4")
+        # TikTok OAuth callback: public — TikTok redirects the browser
+        # here after consent. The state (HMAC-signed, expiring) is the
+        # credential: it names the user and is verified before the code
+        # is exchanged. No bearer token can be presented on a redirect.
+        # On success the tokens are stored server-side and the user is
+        # told to return to Dajavue; on failure the page says so plainly.
+        # No secret ever appears in the page.
+        if path == "/tiktok/oauth/callback":
+            from app import tiktok_draft as td
+            err = qs.get("error", [None])[0]
+            code = qs.get("code", [None])[0]
+            state = qs.get("state", [None])[0]
+            if err:
+                return self._send_html(400, "<html><body><h1>TikTok connect failed</h1>"
+                                       "<p>TikTok did not approve the connection. Return to Dajavue and try again.</p></body></html>")
+            user_id = td.TikTokClient.state_user_id(state) if state else None
+            if (not code or not state or not user_id
+                    or not CONFIG.swap_signing_secret
+                    or not td.TikTokClient.verify_state(state, CONFIG.swap_signing_secret, user_id)):
+                return self._send_html(400, "<html><body><h1>TikTok connect failed</h1>"
+                                       "<p>The connection request could not be verified (it may have expired). Return to Dajavue and connect again.</p></body></html>")
+            try:
+                client = td._client_from_config(CONFIG)
+                tokens = client.exchange_code(code)
+                try:
+                    info = client.get_user_info(tokens["access_token"])
+                except Exception:
+                    info = {}
+                conn = _conn()
+                td.save_connection(conn, user_id, tokens, display_name=info.get("display_name"))
+            except td.TikTokDraftError as e:
+                return self._send_html(400, "<html><body><h1>TikTok connect failed</h1>"
+                                       f"<p>{e.message}</p><p>Return to Dajavue and try again.</p></body></html>")
+            except Exception as e:
+                return self._send_html(500, "<html><body><h1>TikTok connect failed</h1>"
+                                       "<p>The connection could not be saved. Return to Dajavue and try again.</p></body></html>")
+            return self._send_html(200, "<html><body><h1>TikTok connected</h1>"
+                                   "<p>Your TikTok account is connected. Return to Dajavue and send the draft.</p></body></html>")
+        # TikTok connection status: user token only. The frontend reads
+        # deployed/configured/connected/handle/drafts_used_today/
+        # drafts_remaining and degrades to its setup checklist when the
+        # endpoints are not live (404) or not configured.
+        if path == "/tiktok/status":
+            auth = self._auth_user()
+            if not auth: return self._send(401, {"error": "unauthorized: user token required"})
+            user_id, is_admin = auth
+            if is_admin: return self._send(403, {"error": "admin token cannot check another user's TikTok connection via Step 6 endpoints"})
+            from app import tiktok_draft as td
+            try:
+                conn = _conn()
+                return self._send(200, td.connection_status(conn, user_id, CONFIG))
+            except Exception as e:
+                return self._send(500, {"error": str(e)})
         # Step 6 render download: user token only, render must belong to the token user.
         if path.startswith("/renders/") and path.endswith("/file"):
             auth = self._auth_user()
@@ -298,7 +354,7 @@ class H(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         # Step 6 writes: user token only
-        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
+        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip", "/tiktok/draft", "/tiktok/oauth/authorize") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
             auth = self._auth_user()
             if not auth: return self._send(401, {"error": "unauthorized: user token required"})
             user_id, is_admin = auth
@@ -505,6 +561,56 @@ class H(BaseHTTPRequestHandler):
                     return self._send(201, {"job_id": str(jid), "status": "queued",
                                             "project_id": project_id,
                                             "shorts": len(moments)})
+                if path == "/tiktok/oauth/authorize":
+                    # Login Kit authorize URL (video.upload scope). The
+                    # VPS builds it from its own env (client_key +
+                    # redirect URI) and signs the state; the browser
+                    # only ever sees the finished URL. 400 "not
+                    # configured" is what the frontend maps to its
+                    # setup checklist — never a 404 here, which the
+                    # frontend reads as "not deployed".
+                    from app import tiktok_draft as td
+                    client = td._client_from_config(CONFIG)
+                    if not client.configured or not CONFIG.swap_signing_secret:
+                        return self._send(400, {"error": "TikTok is not configured on this server — the developer app still needs creating."})
+                    return self._send(200, {"authorize_url": client.authorize_url(user_id, CONFIG.swap_signing_secret)})
+                if path == "/tiktok/draft":
+                    # TikTok Upload/draft: enqueue only — token refresh,
+                    # optional hflip, chunked upload and the
+                    # external_posts log all run in the worker, never in
+                    # this handler. Poll GET /jobs for the terminal
+                    # state (publish_id + external_post_id merged into
+                    # the job payload on success). Free — the swap
+                    # itself was the charged action. Errors use the
+                    # shapes the frontend maps: 400 "not configured" /
+                    # "not connected" / "render not found", 409 limit,
+                    # never 404 (the frontend reads 404 as "not
+                    # deployed", which is only true when this code is
+                    # not on the server at all).
+                    from app import tiktok_draft as td
+                    try:
+                        cleaned = td.validate_draft_request(body)
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
+                    client = td._client_from_config(CONFIG)
+                    if not client.configured:
+                        return self._send(400, {"error": "TikTok is not configured on this server — the developer app still needs creating."})
+                    with conn.cursor() as cur:
+                        s6.set_user_context(cur, user_id, False)
+                        cur.execute("SELECT id FROM renders WHERE id=%s AND user_id=%s",
+                                    (cleaned["render_id"], user_id))
+                        if not cur.fetchone():
+                            return self._send(400, {"error": "render not found for this user"})
+                    conn.rollback()
+                    conn_row = td.load_connection(conn, user_id)
+                    if not conn_row or not conn_row.get("refresh_token"):
+                        return self._send(400, {"error": "TikTok is not connected — connect it once and drafts will send from here."})
+                    if td.drafts_used_today(conn, user_id) >= td.TIKTOK_DRAFT_DAILY_LIMIT:
+                        return self._send(409, {"error": "Draft limit reached — TikTok allows at most 5 pending inbox drafts in 24 hours. Finish a pending draft in the TikTok app first, then send another."})
+                    brand_id = _resolve_swap_brand(conn, user_id, None)
+                    jid = queue.enqueue(conn, user_id, "tiktok_draft", cleaned,
+                                        brand_id=str(brand_id), is_admin=False)
+                    return self._send(201, {"job_id": str(jid), "status": "queued"})
                 if path == "/assets":
                     out = s6.upload_asset(conn, get_storage(CONFIG), user_id, body["brand_id"], body["kind"], body["category"],
                                           body.get("source_origin"), body.get("production_method"), body["filename"],
@@ -567,9 +673,44 @@ class H(BaseHTTPRequestHandler):
                                 brand_id=body.get("brand_id"), project_id=body.get("project_id"), is_admin=is_admin)
             return self._send(201, {"job_id": str(jid), "status": "queued"})
         except Exception as e: return self._send(400, {"error": str(e)})
+    def do_PATCH(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        # Attach the live TikTok link to a draft-logged external_posts
+        # row (PATCH /external_posts/<id>). Owner-checked server-side;
+        # only platform_post_id changes. Lets Matt close the loop after
+        # he publishes the draft in the TikTok app: the row starts with
+        # platform_post_id = TikTok publish_id, and the PATCH replaces
+        # it with the real tiktok.com link — which is also what stops
+        # the draft counting against the 5-pending daily limit.
+        if path.startswith("/external_posts/"):
+            auth = self._auth_user()
+            if not auth: return self._send(401, {"error": "unauthorized: user token required"})
+            user_id, is_admin = auth
+            if is_admin: return self._send(403, {"error": "admin token cannot edit another user's posts via Step 6 endpoints"})
+            post_id = path.split("/")[2]
+            try:
+                body = self._body()
+                platform_post_id = body.get("platform_post_id")
+                if (not isinstance(platform_post_id, str) or not platform_post_id.strip()
+                        or len(platform_post_id) > 500):
+                    return self._send(400, {"error": "platform_post_id is required (max 500 characters)"})
+                conn = _conn()
+                with conn.cursor() as cur:
+                    s6.set_user_context(cur, user_id, False)
+                    cur.execute("UPDATE external_posts SET platform_post_id=%s WHERE id=%s AND user_id=%s RETURNING id",
+                                (platform_post_id.strip(), post_id, user_id))
+                    row = cur.fetchone()
+                if not row:
+                    return self._send(404, {"error": "external_post not found"})
+                conn.commit()
+                return self._send(200, {"ok": True})
+            except Exception as e:
+                return self._send(500, {"error": str(e)})
+        return self._send(404, {"error": "not found"})
     def log_message(self, *a): pass
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--port", type=int, default=8890); ap.add_argument("--host", default="127.0.0.1"); a = ap.parse_args()
-    print(f"Klipr API (Step 6) on {a.host}:{a.port} env={CONFIG.env} billing={CONFIG.billing_enabled}")
+    print(f"Dajavue API (Step 6) on {a.host}:{a.port} env={CONFIG.env} billing={CONFIG.billing_enabled}")
     ThreadingHTTPServer((a.host, a.port), H).serve_forever()

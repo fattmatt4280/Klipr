@@ -40,6 +40,18 @@ class Config:
     voicebox_url: str = os.environ.get("VOICEBOX_URL", "https://voicebox.dreamwebworkz.com")
     voicebox_secret: str = os.environ.get("VOICEBOX_SECRET", "")
     dub_model_dir: str = os.environ.get("KLIPR_DUB_MODEL_DIR", "") or None
+    # TikTok Upload/draft (Shop Flow v1, app/tiktok_draft.py): Login Kit
+    # + Content Posting API (video.upload scope, draft/inbox only — no
+    # Direct Post). The developer app is created by Matt in the TikTok
+    # developer portal; its client key/secret live in VPS env only and
+    # are never returned to the browser. Without them the server
+    # reports configured=false and the app shows the setup checklist.
+    # TIKTOK_REDIRECT_URI must exactly match the URI registered in the
+    # developer portal; default is the public API origin + the
+    # callback path (see tiktok_draft._client_from_config).
+    tiktok_client_key: str = os.environ.get("TIKTOK_CLIENT_KEY", "")
+    tiktok_client_secret: str = os.environ.get("TIKTOK_CLIENT_SECRET", "")
+    tiktok_redirect_uri: str = os.environ.get("TIKTOK_REDIRECT_URI", "")
     billing_enabled: bool = _bool(os.environ.get("KLIPR_BILLING_ENABLED"), False)
     crm_log_path: str = os.environ.get("KLIPR_CRM_LOG", "crm/events.jsonl")
     auth_token_file: str = os.environ.get("KLIPR_AUTH_TOKEN_FILE", ".klipr_admin_token")

@@ -40,8 +40,8 @@ BRAND_INSERT_SQL = "INSERT INTO brands (user_id, name) VALUES (%s, %s) RETURNING
 RENDER_USER_SQL = "SELECT id FROM renders WHERE id=%s AND user_id=%s"
 RENDER_BRAND_SQL = "SELECT id FROM renders WHERE id=%s AND user_id=%s AND brand_id=%s"
 POST_INSERT_SQL = ("INSERT INTO external_posts (user_id, brand_id, render_id, platform, "
-                   "platform_post_id, cta_keyword, posted_by, acqr_tag) "
-                   "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id")
+                   "platform_post_id, cta_keyword, posted_by, acqr_tag, ads_only, flip) "
+                   "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id")
 
 
 class FakeCursor:
@@ -86,12 +86,12 @@ class FakeCursor:
             self._row = (hit[0][0],) if hit else None
             return
         if s == POST_INSERT_SQL:
-            uid, bid, rid, platform, ppid, kw, by, tag = params
+            uid, bid, rid, platform, ppid, kw, by, tag, ads_only, flip = params
             if any(p[2] == bid and p[6] == kw for p in self.conn.posts):
                 raise Exception('duplicate key value violates unique constraint '
                                 '"external_posts_brand_id_cta_keyword_key"')
             pid = str(uuid.uuid4())
-            self.conn.posts.append([pid, uid, bid, rid, platform, ppid, kw, by, tag])
+            self.conn.posts.append([pid, uid, bid, rid, platform, ppid, kw, by, tag, ads_only, flip])
             self._row = (pid,)
             return
         raise AssertionError(f"unexpected SQL: {sql}")

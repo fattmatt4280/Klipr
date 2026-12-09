@@ -1,4 +1,8 @@
-# Lovable prompt — Klipr: Director mode (pain-point research + real ad script)
+# Lovable prompt — Klipr: Pain Point Director mode (pain-point research + real ad script)
+
+> Relabeled 2026-11-30: this is the original Director, now **Pain Point
+> Director**. The new sub-director is **Story Director** — see
+> `~/workspace/klipr/docs/LOVABLE-PROMPT-klipr-director-story.md`.
 
 Paste this into Lovable as-is. This adds ONE new mode to the Klipr
 app: "Director". It does NOT rebuild the editor, the renderer, or
