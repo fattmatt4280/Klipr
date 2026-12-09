@@ -198,6 +198,29 @@ class ValidateEditRequestTests(unittest.TestCase):
                 {"video_render_id": RENDER,
                  "ops": [{"op": "text", "text": "hi", "color": "red"}]})
 
+    def test_text_color_round_trip(self):
+        """Dec 9 live bug: the validator stored color as 0xFFFFFF and
+        the worker then re-validated the stored spec and rejected its
+        own value. The stored spec must keep the canonical # form and
+        re-validate cleanly."""
+        body = {"video_render_id": RENDER,
+                "ops": [{"op": "text", "text": "hi", "color": "#ffffff"}]}
+        cleaned = ej.validate_edit_request(body)
+        self.assertEqual(cleaned["ops"][0]["color"], "#FFFFFF")
+        revalidated = ej.validate_edit_request(cleaned)
+        self.assertEqual(revalidated["ops"][0]["color"], "#FFFFFF")
+
+    def test_captions_color_round_trip(self):
+        """Same round-trip as text, for the captions op."""
+        body = {"video_render_id": RENDER,
+                "ops": [{"op": "captions", "segments": [
+                    {"start": 0, "end": 1, "text": "hi"}],
+                    "color": "#FFFFFF"}]}
+        cleaned = ej.validate_edit_request(body)
+        self.assertEqual(cleaned["ops"][0]["color"], "#FFFFFF")
+        revalidated = ej.validate_edit_request(cleaned)
+        self.assertEqual(revalidated["ops"][0]["color"], "#FFFFFF")
+
     def test_captions_too_many_segments(self):
         segs = [{"start": i, "end": i + 0.5, "text": "x"}
                 for i in range(51)]
@@ -232,18 +255,20 @@ class DrawtextTests(unittest.TestCase):
         self.assertEqual(ej._pos_expr(0.25, "x", "w"), "0.250*(w-text_w)")
 
     def test_drawtext_filter_timed(self):
-        f = ej._drawtext_filter("SALE", 64, "0xFFFFFF", "center", "top",
+        f = ej._drawtext_filter("SALE", 64, "#FFFFFF", "center", "top",
                                 False, "/fonts/Anton.ttf", 1.0, 3.0)
         self.assertIn("fontfile=/fonts/Anton.ttf", f)
         self.assertIn("text='SALE'", f)
         self.assertIn("fontsize=64", f)
+        self.assertIn("fontcolor=0xFFFFFF", f)
         self.assertIn("enable='between(t,1.000,3.000)'", f)
         self.assertNotIn("box=1", f)
 
     def test_drawtext_filter_box(self):
-        f = ej._drawtext_filter("hi", 48, "0xFFFFFF", "center", "bottom",
+        f = ej._drawtext_filter("hi", 48, "#FFFFFF", "center", "bottom",
                                 True, "/fonts/Anton.ttf")
         self.assertIn("box=1", f)
+        self.assertIn("fontcolor=0xFFFFFF", f)
         self.assertIn("boxcolor=black@0.5", f)
 
 
@@ -291,7 +316,7 @@ class BuildFilterTests(unittest.TestCase):
     def test_canonical_order_regardless_of_list_order(self):
         filt, _, _, _ = ej.build_edit_filter(
             [{"op": "music", "music_asset_id": MUSIC_ASSET, "volume": 0.3},
-             {"op": "text", "text": "hi", "font_size": 48, "color": "0xFFFFFF",
+             {"op": "text", "text": "hi", "font_size": 48, "color": "#FFFFFF",
               "x": "center", "y": "bottom", "box": False},
              {"op": "trim", "start": 0.0, "end": 2.0}],
             320, 576, 2.0, True, self.FONT)
@@ -373,7 +398,8 @@ class RealFfmpegEditTests(unittest.TestCase):
              "-i", f"sine=frequency={frequency}:duration={duration}",
              "-c:a", "aac", path], check=True, timeout=60)
 
-    def _run_edit(self, tmp, ops, with_audio=True, duration=4.0):
+    def _run_edit(self, tmp, ops, with_audio=True, duration=4.0,
+                  round_trip=False):
         video = os.path.join(tmp, "video.mp4")
         self._make_video(video, duration=duration, with_audio=with_audio)
         music = os.path.join(tmp, "music.m4a")
@@ -383,10 +409,14 @@ class RealFfmpegEditTests(unittest.TestCase):
         cur = FakeCursor(render_row=render_row,
                          asset_rows={VIDEO_ASSET: _video_row(),
                                      MUSIC_ASSET: _audio_row()})
-        out = ej.execute_edit(
-            FakeConn(cur), storage, USER,
-            {"video_render_id": RENDER, "project_id": PROJECT,
-             "brand_id": BRAND, "ops": ops})
+        body = {"video_render_id": RENDER, "ops": ops}
+        if round_trip:
+            # Live path exactly: the handler validates and stores the
+            # cleaned spec; the worker re-validates that stored spec.
+            # This is what failed live on Dec 9 for text/captions.
+            body = ej.validate_edit_request(body)
+        body.update({"project_id": PROJECT, "brand_id": BRAND})
+        out = ej.execute_edit(FakeConn(cur), storage, USER, body)
         return out, storage
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
@@ -436,6 +466,41 @@ class RealFfmpegEditTests(unittest.TestCase):
                     {"op": "trim", "start": 0, "end": 99},
                 ], duration=4.0)
             self.assertIn("past the video duration", str(ctx.exception))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                         "ffmpeg/ffprobe not available")
+    def test_text_edit_round_trip_real(self):
+        """Dec 9 live bug, end to end: trim + text through the exact
+        handler -> stored spec -> worker path. Failed live with
+        'color must be a #RRGGBB hex string' before the fix."""
+        from app import dub
+        with tempfile.TemporaryDirectory() as tmp:
+            out, storage = self._run_edit(tmp, [
+                {"op": "trim", "start": 0.5, "end": 2.5},
+                {"op": "text", "text": "SALE", "font_size": 48,
+                 "color": "#FFFFFF", "x": "center", "y": "top"},
+            ], round_trip=True)
+            self.assertAlmostEqual(out["duration_sec"], 2.0, places=1)
+            info = dub.probe_video_info(storage.get_path(out["file_path"]))
+            self.assertIsNotNone(info)
+            self.assertTrue(info["has_audio"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                         "ffmpeg/ffprobe not available")
+    def test_captions_edit_round_trip_real(self):
+        """Same live round-trip as text, for captions."""
+        from app import dub
+        with tempfile.TemporaryDirectory() as tmp:
+            out, storage = self._run_edit(tmp, [
+                {"op": "trim", "start": 0.0, "end": 3.0},
+                {"op": "captions", "segments": [
+                    {"start": 0, "end": 1.5, "text": "hello"},
+                    {"start": 1.5, "end": 3.0, "text": "world"}]},
+            ], round_trip=True)
+            self.assertAlmostEqual(out["duration_sec"], 3.0, places=1)
+            info = dub.probe_video_info(storage.get_path(out["file_path"]))
+            self.assertIsNotNone(info)
+            self.assertTrue(info["has_audio"])
 
 
 class McpManifestTests(unittest.TestCase):
