@@ -572,13 +572,20 @@ class H(BaseHTTPRequestHandler):
                     # asset (POST /assets, kind="audio", then activate),
                     # then names the video (a finished render_id or a
                     # video asset_id) and the audio_asset_id here. The
-                    # worker fits the audio to the video duration and
-                    # muxes through the dub's mux_dub — the new audio
-                    # REPLACES the video's original audio, the video
-                    # stream is copied, and the source is never touched.
-                    # Poll GET /jobs for the job payload, which the
-                    # worker merges render_id into on completion;
-                    # download via GET /renders/<render_id>/file.
+                    # worker fits the audio to the target duration and
+                    # muxes through the dub's mux_dub (mode="replace":
+                    # the new audio REPLACES the video's original audio)
+                    # or mux_mix (mode="mix": voiceover at full volume,
+                    # original ducked to 0.25). pad_video=true freezes
+                    # the last frame to extend the video when the
+                    # voiceover outlasts it (capped at 120s output);
+                    # otherwise longer audio is trimmed to the video.
+                    # The video stream is copied (except a padded
+                    # video, which is re-encoded), and the source is
+                    # never touched. Poll GET /jobs for the job payload,
+                    # which the worker merges render_id into on
+                    # completion; download via
+                    # GET /renders/<render_id>/file.
                     # A render-sourced merge reuses the source render's
                     # project/brand (dub-style); an asset-sourced merge
                     # gets one fresh project (synthesized blueprint).

@@ -9,16 +9,28 @@ in the request handler — same enqueue-only rule as /swap, /clip and
 /effects/render — and the result is a new finished_video asset + render
 row, downloadable via GET /renders/<render_id>/file.
 
-Semantics are the dub's semantics: the new audio REPLACES the video's
-original audio (it is not mixed over it), the video stream is copied
-without re-encoding, and the source video is never touched — the
-original-audio video stays intact, the merged video is a second,
-additional finished_video asset. The merge runs through the dub's
-mux_dub() — there is exactly one ffmpeg mux path in the codebase.
+Semantics are the dub's semantics: by default the new audio
+REPLACES the video's original audio (it is not mixed over it), the
+video stream is copied without re-encoding, and the source video is
+never touched — the original-audio video stays intact, the merged
+video is a second, additional finished_video asset. The merge runs
+through the dub's mux_dub() — there is exactly one ffmpeg mux path
+in the codebase for replace; mix adds one amix path (see mux_mix).
+
+Two extensions, both opt-in so plain replace behaviour is unchanged:
+
+- mode="mix": the voiceover is mixed WITH the original audio instead
+  of replacing it — voiceover at full volume, original ducked to
+  0.25 (-12 dB). A video with no audio stream degrades gracefully to
+  replace behaviour.
+- pad_video=true: when the voiceover outlasts the video, the video is
+  extended to match the audio by freezing its last frame (tpad) —
+  instead of trimming the audio. The padded output may not exceed
+  the 120s video cap.
 
 The one step the dub does not need: the audio is arbitrary (a recorded
 voiceover, not a dub track built to the video's length), so it is
-fitted to the video duration first — longer audio is trimmed, shorter
+fitted to the target duration first — longer audio is trimmed, shorter
 audio is padded with silence — the same apad/atrim rule the dub track
 builder uses. A merge never fails the source: a bad audio file or a
 failed ffmpeg step fails the merge job only.
@@ -37,7 +49,12 @@ from app import dub
 
 MAX_VIDEO_SEC = 120.0  # same cap as swap source clips
 MAX_AUDIO_BYTES = 100 * 1024 * 1024  # same cap as swap source files
-MERGE_MODES = ("replace",)
+MAX_PADDED_SEC = MAX_VIDEO_SEC  # padded output may not exceed the video cap
+MERGE_MODES = ("replace", "mix")
+# Mix balance: voiceover at full volume, original audio ducked to
+# 0.25 (-12 dB) underneath. amix normalize=0 keeps these levels as
+# specified instead of re-normalizing the ducked track back up.
+MIX_ORIG_VOLUME = 0.25
 
 
 class MergeError(RuntimeError):
@@ -53,7 +70,8 @@ def _uuid_str(value):
 
 def validate_merge_request(body):
     """Validate a POST /merge body. Returns a cleaned dict:
-    {"video_render_id"|"video_asset_id", "audio_asset_id", "mode"}.
+    {"video_render_id"|"video_asset_id", "audio_asset_id", "mode",
+    "pad_video"}.
     Raises ValueError on anything malformed. Ownership and existence
     are checked by the handler/worker, not here."""
     if not isinstance(body, dict):
@@ -68,8 +86,12 @@ def validate_merge_request(body):
         raise ValueError("audio_asset_id is required")
     mode = body.get("mode", "replace")
     if mode not in MERGE_MODES:
-        raise ValueError("mode must be 'replace'")
-    cleaned = {"audio_asset_id": audio_asset_id, "mode": mode}
+        raise ValueError("mode must be 'replace' or 'mix'")
+    pad_video = body.get("pad_video", False)
+    if not isinstance(pad_video, bool):
+        raise ValueError("pad_video must be a boolean when given")
+    cleaned = {"audio_asset_id": audio_asset_id, "mode": mode,
+               "pad_video": pad_video}
     if video_render_id:
         cleaned["video_render_id"] = video_render_id
     else:
@@ -110,6 +132,71 @@ def fit_audio_to_duration(audio_path, duration, out_path, ffmpeg="ffmpeg"):
     res = dub._run(cmd, timeout=300)
     if res.returncode != 0 or not os.path.exists(out_path):
         raise MergeError(f"audio fit failed: {(res.stderr or '').strip()[:300]}")
+    return out_path
+
+
+def pad_video_to_duration(video_path, duration, out_path, ffmpeg="ffmpeg"):
+    """Extend a video to exactly `duration` seconds by freezing its
+    last frame (tpad, stop_mode=clone) for the extra time. The video
+    stream is re-encoded (libx264, yuv420p, crf 23) — a copied stream
+    cannot gain frames — while the original audio stream, if any, is
+    copied untouched. Raises MergeError on failure or when the video
+    is already at least `duration` (callers only pad when the audio
+    outlasts the video)."""
+    duration = float(duration)
+    if duration <= 0:
+        raise MergeError("target duration must be > 0")
+    src = dub.probe_duration(video_path)
+    if src is None:
+        raise MergeError("could not probe video duration")
+    extra = duration - src
+    if extra <= 0:
+        raise MergeError("video is already at least the target duration")
+    cmd = [ffmpeg, "-y", "-v", "error", "-i", video_path,
+           "-vf", f"tpad=stop_mode=clone:stop_duration={extra:.3f}",
+           "-map", "0:v", "-map", "0:a?",
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23",
+           "-c:a", "copy", "-t", f"{duration:.3f}",
+           "-movflags", "+faststart", out_path]
+    res = dub._run(cmd, timeout=600)
+    if res.returncode != 0 or not os.path.exists(out_path):
+        raise MergeError(f"video pad failed: {(res.stderr or '').strip()[:300]}")
+    return out_path
+
+
+def mux_mix(video_path, voiceover_path, out_path,
+            orig_volume=MIX_ORIG_VOLUME, ffmpeg="ffmpeg"):
+    """Mix the voiceover WITH the video's original audio: voiceover at
+    full volume, original ducked to `orig_volume` (0.25, -12 dB),
+    amix normalize=0 so the ducked level stays ducked. The video
+    stream is copied; audio is AAC; source metadata is stripped and
+    the AI-generated label applied, same as mux_dub. The voiceover
+    track is the amix duration reference, so the output runs exactly
+    its length (callers fit it to the target duration first). A video
+    with no audio stream degrades gracefully to replace behaviour
+    (mux_dub). Raises MergeError on failure."""
+    duration = dub.probe_duration(video_path)
+    if duration is None:
+        raise MergeError("could not probe video duration")
+    if not dub.probe_has_audio(video_path):
+        try:
+            return dub.mux_dub(video_path, voiceover_path, out_path,
+                               ffmpeg=ffmpeg)
+        except dub.DubError as e:
+            raise MergeError(f"mix mux failed: {e}")
+    filt = (f"[0:a]volume={orig_volume:.2f}[orig];"
+            f"[1:a][orig]amix=inputs=2:normalize=0:duration=first[aout]")
+    cmd = [ffmpeg, "-y", "-v", "error", "-i", video_path,
+           "-i", voiceover_path, "-filter_complex", filt,
+           "-map", "0:v", "-map", "[aout]",
+           "-c:v", "copy", "-c:a", "aac",
+           "-map_metadata", "-1",
+           "-metadata", "comment=AI-generated",
+           "-t", f"{duration:.3f}",
+           "-movflags", "+faststart", out_path]
+    res = dub._run(cmd, timeout=600)
+    if res.returncode != 0 or not os.path.exists(out_path):
+        raise MergeError(f"mix mux failed: {(res.stderr or '').strip()[:300]}")
     return out_path
 
 
@@ -198,15 +285,40 @@ def execute_merge(conn, storage, user_id, payload, job_id=None):
                          f"merge v1 limit is {MAX_VIDEO_SEC:.0f}s")
     if not dub.probe_has_audio(audio_path):
         raise MergeError("audio asset has no audio stream")
+    audio_duration = dub.probe_duration(audio_path)
+    if not audio_duration:
+        raise MergeError("could not probe audio duration")
+    # Video padding (opt-in): when the voiceover outlasts the video,
+    # freeze the last frame to cover the extra time instead of
+    # trimming the audio. The padded output may not exceed the 120s
+    # video cap. Without pad_video, the old rule stands: the audio
+    # is trimmed to the video duration.
+    pad_video = bool(cleaned.get("pad_video"))
+    target_duration = duration
+    if pad_video and audio_duration > duration:
+        if audio_duration > MAX_PADDED_SEC:
+            raise MergeError(f"voiceover is {audio_duration:.0f}s — a "
+                             f"padded merge would exceed the "
+                             f"{MAX_PADDED_SEC:.0f}s limit; trim the "
+                             f"voiceover or send pad_video=false")
+        target_duration = audio_duration
 
     render_id = str(uuid.uuid4())
     with tempfile.TemporaryDirectory() as tmp:
+        video_for_mux = video_path
+        if target_duration > duration:
+            padded = os.path.join(tmp, "merge-padded.mp4")
+            pad_video_to_duration(video_path, target_duration, padded)
+            video_for_mux = padded
         fitted = os.path.join(tmp, "merge-audio.wav")
-        fit_audio_to_duration(audio_path, duration, fitted)
+        fit_audio_to_duration(audio_path, target_duration, fitted)
         merged_filename = f"merge-{uuid.uuid4().hex[:8]}.mp4"
         merged_tmp = os.path.join(tmp, merged_filename)
         try:
-            dub.mux_dub(video_path, fitted, merged_tmp)
+            if cleaned["mode"] == "mix":
+                mux_mix(video_for_mux, fitted, merged_tmp)
+            else:
+                dub.mux_dub(video_for_mux, fitted, merged_tmp)
         except dub.DubError as e:
             raise MergeError(f"merge mux failed: {e}")
         with open(merged_tmp, "rb") as f:
@@ -214,7 +326,7 @@ def execute_merge(conn, storage, user_id, payload, job_id=None):
         merged_hash = hashlib.sha256(merged_bytes).hexdigest()
         rel_path = storage.put(user_id, brand_id, "finished_video",
                                merged_filename, merged_tmp)
-    merged_duration = dub.probe_duration(storage.get_path(rel_path)) or duration
+    merged_duration = dub.probe_duration(storage.get_path(rel_path)) or target_duration
     with conn.cursor() as cur:
         s6.set_user_context(cur, user_id, False)
         cur.execute("""INSERT INTO assets (user_id, brand_id, type, storage_path, kind, category,
@@ -231,7 +343,8 @@ def execute_merge(conn, storage, user_id, payload, job_id=None):
                     (render_id, user_id, project_id, brand_id, finished_asset_id,
                      json.dumps({"merge_of": cleaned.get("video_render_id") or cleaned.get("video_asset_id"),
                                  "audio_asset_id": audio_asset_id,
-                                 "mode": cleaned["mode"]}),
+                                 "mode": cleaned["mode"],
+                                 "pad_video": pad_video}),
                      aspect_ratio, rel_path, 0))
         if video_asset_id:
             cur.execute("""INSERT INTO asset_relationships (user_id, brand_id, source_asset_id,
@@ -244,4 +357,5 @@ def execute_merge(conn, storage, user_id, payload, job_id=None):
             "duration_sec": round(merged_duration, 2),
             "video_render_id": cleaned.get("video_render_id"),
             "video_asset_id": cleaned.get("video_asset_id"),
-            "audio_asset_id": audio_asset_id, "mode": cleaned["mode"]}
+            "audio_asset_id": audio_asset_id, "mode": cleaned["mode"],
+            "pad_video": pad_video}
