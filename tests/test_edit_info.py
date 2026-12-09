@@ -117,13 +117,19 @@ class OptionsTests(unittest.TestCase):
                      "effect_glitch", "photo_motion_zoom"):
             self.assertIn(want, ids)
 
-    def test_unavailable_lists_what_lovable_asked_about(self):
+    def test_unavailable_lists_what_is_truly_missing(self):
+        # Text overlays, captions, music and free zoom are available
+        # now through the composed edit job (POST /edit) — only speed
+        # change and standalone crop remain genuinely unavailable.
         un = {u["id"]: u for u in ei.get_edit_options()["unavailable"]}
-        for want in ("text_overlay", "captions", "music", "speed_change",
-                     "crop_standalone", "zoom_free"):
+        for want in ("speed_change", "crop_standalone"):
             self.assertIn(want, un)
             self.assertFalse(un[want]["available"])
             self.assertTrue(un[want]["reason"], want)
+        ops = {op["id"] for op in ei.get_edit_options()["operations"]}
+        for now_available in ("text_overlay", "captions", "music",
+                               "zoom_free", "edit_compose"):
+            self.assertIn(now_available, ops)
 
     def test_merge_modes_match_merge_module(self):
         from app import merge as mg

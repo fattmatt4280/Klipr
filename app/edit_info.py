@@ -6,9 +6,10 @@ render jobs, no writes. Two things:
 
 - GET /edit/options: the audited capability list below. Every entry
   names a real code path that exists in this repo. Operations Lovable
-  asked about with NO implementation (text overlays, captions,
-  music, speed change, standalone crop, free zoom) are listed under
-  "unavailable" with the reason — never presented as available.
+  asked about with NO implementation (speed change, standalone crop)
+  are listed under "unavailable" with the reason — never presented as
+  available. Text overlays, captions, music and free zoom are
+  available through the composed edit job (POST /edit, app/edit_job.py).
 - GET /edit/video-info: probe one video the caller owns (render id
   or asset id) and return duration / resolution / fps / streams /
   audio presence / file size. Read-only; probes with ffprobe via
@@ -86,6 +87,68 @@ EDIT_OPTIONS = {
             "implemented_in": "app/merge.py (pad_video_to_duration)",
         },
         {
+            "id": "edit_compose",
+            "name": "Composed edit job (trim + zoom + text + captions + music)",
+            "available": True,
+            "endpoint": "POST /edit",
+            "description": "One edit job that renders a whole spec in a single ffmpeg pass (enqueue-only, worker renders, poll GET /jobs, download via GET /renders/<id>/file). Ops apply in canonical order — trim, then zoom, then text/captions, then music — regardless of list order. At most one trim, one zoom, one captions and one music op; multiple text ops allowed. The source video is never touched; output is a new finished_video asset + render row.",
+            "parameters": [
+                {"name": "video_render_id", "type": "uuid", "required": "exactly one of video_render_id / video_asset_id"},
+                {"name": "video_asset_id", "type": "uuid", "required": "exactly one of video_render_id / video_asset_id", "description": "video_clip or finished_video asset, status active."},
+                {"name": "ops", "type": "array of op objects (see trim, zoom, text, captions, music entries)", "required": True, "description": ">= 1 op."},
+            ],
+            "limits": {"video_max_sec": 120.0, "audio_max_bytes": 104857600},
+            "implemented_in": "app/edit_job.py (validate_edit_request, execute_edit)",
+        },
+        {
+            "id": "text_overlay",
+            "name": "Text overlays",
+            "available": True,
+            "endpoint": "POST /edit",
+            "description": "drawtext overlay in the composed edit job. Font is the bundled Anton (DejaVuSans fallback).",
+            "parameters": [
+                {"name": "ops[]", "type": "object", "required": True, "description": "{\"op\": \"text\", \"text\": \"SALE\", \"font_size\": 48, \"color\": \"#FFFFFF\", \"x\": \"center\", \"y\": \"bottom\", \"start\": 0, \"end\": 5, \"box\": false}. x/y are left/center/right (or 0-1 fraction) and top/center/bottom (or 0-1 fraction). start/end optional (default: whole clip)."},
+            ],
+            "limits": {"text_max_chars": 200, "font_size": [16, 200]},
+            "implemented_in": "app/edit_job.py (drawtext filter, fontfile())",
+        },
+        {
+            "id": "captions",
+            "name": "Captions / subtitles burn-in",
+            "available": True,
+            "endpoint": "POST /edit",
+            "description": "Burn-in captions in the composed edit job: one drawtext per segment, each shown only between its start/end. There is no .srt/.ass file path — segments come in the edit spec.",
+            "parameters": [
+                {"name": "ops[]", "type": "object", "required": True, "description": "{\"op\": \"captions\", \"segments\": [{\"start\": 0, \"end\": 2, \"text\": \"hi\"}], \"font_size\": 48, \"color\": \"#FFFFFF\", \"x\": \"center\", \"y\": \"bottom\", \"box\": true}."},
+            ],
+            "limits": {"segments_max": 50, "text_max_chars": 200, "font_size": [16, 200]},
+            "implemented_in": "app/edit_job.py (drawtext chain per segment)",
+        },
+        {
+            "id": "music",
+            "name": "Music track",
+            "available": True,
+            "endpoint": "POST /edit",
+            "description": "Mix a supplied music track under the video in the composed edit job (original audio stays at full volume; the track loops to cover the video). There is no music library on the server — the caller supplies the track as an active audio asset.",
+            "parameters": [
+                {"name": "ops[]", "type": "object", "required": True, "description": "{\"op\": \"music\", \"music_asset_id\": \"<uuid>\", \"volume\": 0.3}. volume 0.05-1.0, default 0.3."},
+            ],
+            "limits": {"audio_max_bytes": 104857600, "volume": [0.05, 1.0]},
+            "implemented_in": "app/edit_job.py (amix, music loop)",
+        },
+        {
+            "id": "zoom_free",
+            "name": "Free zoom (factor / direction / keyframes)",
+            "available": True,
+            "endpoint": "POST /edit",
+            "description": "Parameterizable zoom in the composed edit job: static factor into a focus point, or an animated linear push from one factor to another over the (trimmed) clip. Implemented as scale + crop with time expressions.",
+            "parameters": [
+                {"name": "ops[]", "type": "object", "required": True, "description": "{\"op\": \"zoom\", \"factor\": 1.5, \"focus_x\": 0.5, \"focus_y\": 0.4} or {\"op\": \"zoom\", \"from_factor\": 1.0, \"to_factor\": 1.5, \"focus_x\": 0.5, \"focus_y\": 0.5}. factor 1.0-2.0; focus 0-1 each (centre default)."},
+            ],
+            "limits": {"factor": [1.0, 2.0]},
+            "implemented_in": "app/edit_job.py (scale + crop)",
+        },
+        {
             "id": "flip_horizontal",
             "name": "Horizontal flip (mirror)",
             "available": True,
@@ -143,24 +206,6 @@ EDIT_OPTIONS = {
     ],
     "unavailable": [
         {
-            "id": "text_overlay",
-            "name": "Text overlays",
-            "available": False,
-            "reason": "No drawtext / text-rendering implementation exists on the server. Text animation templates live in the editor (Klipr effects bible), not in server ffmpeg.",
-        },
-        {
-            "id": "captions",
-            "name": "Captions / subtitles burn-in",
-            "available": False,
-            "reason": "No subtitle path exists on the server (no .srt/.ass handling, no subtitles filter). Captions are editor-side only.",
-        },
-        {
-            "id": "music",
-            "name": "Music track",
-            "available": False,
-            "reason": "No music library and no music-track mixing exist. MusicAdapter.pick() is a placeholder stub returning a label, and the blueprint 'music' field is metadata only — it is never rendered into audio. The only audio mixing on the server is a voiceover over/with original audio (POST /merge).",
-        },
-        {
             "id": "speed_change",
             "name": "Speed change",
             "available": False,
@@ -171,12 +216,6 @@ EDIT_OPTIONS = {
             "name": "Standalone crop",
             "available": False,
             "reason": "No standalone crop endpoint. Centre-crop to cover only runs inside /clip (720x1280 shorts) and the collage effect strips.",
-        },
-        {
-            "id": "zoom_free",
-            "name": "Free zoom (factor / direction / keyframes)",
-            "available": False,
-            "reason": "Zoom exists only as the fixed Ken Burns push-in in photo-motion (max 1.3x). No parameterizable zoom on video clips.",
         },
     ],
     "global_limits": {
