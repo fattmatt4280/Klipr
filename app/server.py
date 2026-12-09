@@ -267,8 +267,14 @@ class H(BaseHTTPRequestHandler):
             try:
                 conn = _conn()
                 return self._send(200, td.connection_status(conn, user_id, CONFIG))
-            except Exception as e:
-                return self._send(500, {"error": str(e)})
+            except Exception:
+                # Never leak a raw Python repr to the app (2026-12-09:
+                # the Post screen showed "tuple index out of range").
+                # The traceback goes to the server log, where the real
+                # cause can be found; the app gets a plain message.
+                import traceback
+                traceback.print_exc()
+                return self._send(500, {"error": "TikTok status check failed"})
         # Read-only editor info (Step 6, user token only): what the
         # server's editor can actually do, and video info for one
         # owned video. Info only — no jobs, no writes, no rendering.
