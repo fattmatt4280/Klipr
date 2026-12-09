@@ -21,6 +21,10 @@ Step 6 (user token ONLY, never the admin token, never client-supplied user_id):
   finished render or video asset; enqueues a merge job; user token
   only. Replaces the video's audio, video stream copied, source
   untouched — the dub's mux, exposed as an endpoint),
+  GET /edit/options (read-only audited list of what the server's
+  editor can actually do, for Lovable/MCP; user token only),
+  GET /edit/video-info (read-only ffprobe info for one owned video
+  render or asset; user token only),
   GET /swap-source/<job_id>/<chunk> (public, HMAC-signed + expiring —
   serves staged swap chunks to OpenRouter; no bearer token),
   POST /external_posts, GET /external_posts,
@@ -247,6 +251,39 @@ class H(BaseHTTPRequestHandler):
             try:
                 conn = _conn()
                 return self._send(200, td.connection_status(conn, user_id, CONFIG))
+            except Exception as e:
+                return self._send(500, {"error": str(e)})
+        # Read-only editor info (Step 6, user token only): what the
+        # server's editor can actually do, and video info for one
+        # owned video. Info only — no jobs, no writes, no rendering.
+        # The frontend degrades to its own defaults when these 404
+        # (not deployed yet).
+        if path == "/edit/options":
+            auth = self._auth_user()
+            if not auth: return self._send(401, {"error": "unauthorized: user token required"})
+            user_id, is_admin = auth
+            if is_admin: return self._send(403, {"error": "admin token cannot use Step 6 endpoints"})
+            from app import edit_info as ei
+            return self._send(200, ei.get_edit_options())
+        if path == "/edit/video-info":
+            auth = self._auth_user()
+            if not auth: return self._send(401, {"error": "unauthorized: user token required"})
+            user_id, is_admin = auth
+            if is_admin: return self._send(403, {"error": "admin token cannot use Step 6 endpoints"})
+            from app import edit_info as ei
+            try:
+                cleaned = ei.validate_video_info_request(qs)
+                conn = _conn()
+                kind, vid, local_path = ei.resolve_video_source(conn, get_storage(CONFIG), user_id, cleaned)
+                return self._send(200, ei.video_info_for_path(kind, vid, local_path))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            except ei.EditInfoError as e:
+                # Ownership / missing-file failures are client errors
+                # (same shapes as /merge); only a failed probe is 500.
+                if str(e) == "could not probe video file":
+                    return self._send(500, {"error": str(e)})
+                return self._send(400, {"error": str(e)})
             except Exception as e:
                 return self._send(500, {"error": str(e)})
         # Step 6 render download: user token only, render must belong to the token user.
