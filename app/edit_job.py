@@ -110,9 +110,27 @@ def _clean_text(text, name, max_len=MAX_TEXT_LEN):
 
 
 def _clean_color(color):
+    """Validate a color and return its canonical form: #RRGGBB.
+
+    The stored job spec keeps the canonical '#' form. The worker
+    re-validates the stored spec, so the stored form must pass this
+    same check — converting to ffmpeg's 0x form here broke that
+    round-trip (the worker rejected the server's own stored value).
+    The 0x conversion happens only at filter-build time, in
+    _ffmpeg_color()."""
     if not isinstance(color, str) or not _HEX_COLOR.match(color):
         raise ValueError("color must be a #RRGGBB hex string")
-    return "0x" + color.lstrip("#").upper()
+    return "#" + color.lstrip("#").upper()
+
+
+def _ffmpeg_color(color):
+    """Canonical #RRGGBB -> ffmpeg 0xRRGGBB for drawtext fontcolor.
+    Defensive about a stray 0x prefix so a non-canonical value can
+    never produce a doubled 0x0x prefix."""
+    hexpart = color.upper().lstrip("#")
+    if hexpart.startswith("0X"):
+        hexpart = hexpart[2:]
+    return "0x" + hexpart
 
 
 def _clean_time_range(start, end, name="op"):
@@ -300,11 +318,12 @@ def _pos_expr(value, axis, dim):
 
 
 def _drawtext_filter(text, font_size, color, x, y, box, font, start=None, end=None):
-    """One drawtext filter string."""
+    """One drawtext filter string. color is the canonical #RRGGBB
+    from the validated spec; ffmpeg wants 0xRRGGBB here."""
     parts = [f"fontfile={font}",
              f"text='{_escape_drawtext(text)}'",
              f"fontsize={int(font_size)}",
-             f"fontcolor={color}",
+             f"fontcolor={_ffmpeg_color(color)}",
              f"x={_pos_expr(x, 'x', 'w')}",
              f"y={_pos_expr(y, 'y', 'h')}"]
     if box:

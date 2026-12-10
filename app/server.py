@@ -1,6 +1,7 @@
 """Klipr API server, Phase 0 + Step 6.
 Stdlib only + psycopg2.
 Endpoints: GET /health (public).
+GET /terms and GET /privacy (public legal pages, app/legal.py).
 Legacy Phase 0 (admin token or user token): GET /templates, GET /brands, GET /jobs, POST /jobs.
 Step 6 (user token ONLY, never the admin token, never client-supplied user_id):
   POST /assets, POST /assets/<id>/activate, GET /assets,
@@ -184,6 +185,15 @@ class H(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         if path == "/health":
             return self._send(200, {"status": "ok", "env": CONFIG.env, "billing_enabled": CONFIG.billing_enabled, "phase": "6", "dww_mount": True})
+        # Public legal pages: no login, no JavaScript. The TikTok
+        # developer portal links here for the Dajavue app's Terms of
+        # Service and Privacy Policy URLs.
+        if path == "/terms":
+            from app import legal
+            return self._send_html(200, legal.terms_html())
+        if path == "/privacy":
+            from app import legal
+            return self._send_html(200, legal.privacy_html())
         # Swap source chunks: public, HMAC-signed + expiring. OpenRouter
         # fetches the staged chunk from this URL, so no bearer token can
         # be presented — the signed URL itself is the credential. The
