@@ -21,6 +21,16 @@ Step 6 (user token ONLY, never the admin token, never client-supplied user_id):
   finished render or video asset; enqueues a merge job; user token
   only. Replaces the video's audio, video stream copied, source
   untouched — the dub's mux, exposed as an endpoint),
+  GET /edit/options (read-only audited list of what the server's
+  editor can actually do, for Lovable/MCP; user token only),
+  GET /edit/video-info (read-only ffprobe info for one owned video
+  render or asset; user token only),
+  POST /edit (composed edit job: trim + zoom + text + captions +
+  music in one ffmpeg pass; enqueues an edit job; user token only.
+  Source never touched — output is a new finished_video asset +
+  render row, same as /merge),
+  GET /jobs/<id> (poll one job's status + result payload; user token
+  sees own jobs, admin sees all),
   GET /swap-source/<job_id>/<chunk> (public, HMAC-signed + expiring —
   serves staged swap chunks to OpenRouter; no bearer token),
   POST /external_posts, GET /external_posts,
@@ -249,6 +259,39 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, td.connection_status(conn, user_id, CONFIG))
             except Exception as e:
                 return self._send(500, {"error": str(e)})
+        # Read-only editor info (Step 6, user token only): what the
+        # server's editor can actually do, and video info for one
+        # owned video. Info only — no jobs, no writes, no rendering.
+        # The frontend degrades to its own defaults when these 404
+        # (not deployed yet).
+        if path == "/edit/options":
+            auth = self._auth_user()
+            if not auth: return self._send(401, {"error": "unauthorized: user token required"})
+            user_id, is_admin = auth
+            if is_admin: return self._send(403, {"error": "admin token cannot use Step 6 endpoints"})
+            from app import edit_info as ei
+            return self._send(200, ei.get_edit_options())
+        if path == "/edit/video-info":
+            auth = self._auth_user()
+            if not auth: return self._send(401, {"error": "unauthorized: user token required"})
+            user_id, is_admin = auth
+            if is_admin: return self._send(403, {"error": "admin token cannot use Step 6 endpoints"})
+            from app import edit_info as ei
+            try:
+                cleaned = ei.validate_video_info_request(qs)
+                conn = _conn()
+                kind, vid, local_path = ei.resolve_video_source(conn, get_storage(CONFIG), user_id, cleaned)
+                return self._send(200, ei.video_info_for_path(kind, vid, local_path))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            except ei.EditInfoError as e:
+                # Ownership / missing-file failures are client errors
+                # (same shapes as /merge); only a failed probe is 500.
+                if str(e) == "could not probe video file":
+                    return self._send(500, {"error": str(e)})
+                return self._send(400, {"error": str(e)})
+            except Exception as e:
+                return self._send(500, {"error": str(e)})
         # Step 6 render download: user token only, render must belong to the token user.
         if path.startswith("/renders/") and path.endswith("/file"):
             auth = self._auth_user()
@@ -347,6 +390,20 @@ class H(BaseHTTPRequestHandler):
                         cur.execute("SELECT id, name FROM brands ORDER BY created_at DESC LIMIT 50")
                     return self._send(200, {"brands": [{"id": str(r[0]), "name": r[1]} for r in cur.fetchall()]})
                 if path.startswith("/jobs"):
+                    # Single job: GET /jobs/<id> (poll one job's status +
+                    # result payload). User token sees own jobs only;
+                    # admin token sees all. The list shape below is
+                    # unchanged.
+                    parts = [p for p in path.split("/") if p]
+                    if len(parts) == 2:
+                        job_id = parts[1]
+                        if user_id:
+                            cur.execute("SELECT id, kind, status, attempts, credit_cost, created_at, error, payload FROM jobs WHERE id=%s AND user_id=%s", (job_id, user_id))
+                        else:
+                            cur.execute("SELECT id, kind, status, attempts, credit_cost, created_at, error, payload FROM jobs WHERE id=%s", (job_id,))
+                        r = cur.fetchone()
+                        if not r: return self._send(404, {"error": "job not found"})
+                        return self._send(200, {"job": {"id": str(r[0]), "kind": r[1], "status": r[2], "attempts": r[3], "credit_cost": r[4], "created_at": str(r[5]), "error": r[6], "payload": r[7]}})
                     if user_id:
                         cur.execute("SELECT id, kind, status, attempts, credit_cost, created_at, error, payload FROM jobs WHERE user_id=%s ORDER BY created_at DESC LIMIT 50", (user_id,))
                     else:
@@ -358,7 +415,7 @@ class H(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         # Step 6 writes: user token only
-        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip", "/merge", "/tiktok/draft", "/tiktok/oauth/authorize") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
+        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip", "/merge", "/edit", "/tiktok/draft", "/tiktok/oauth/authorize") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
             auth = self._auth_user()
             if not auth: return self._send(401, {"error": "unauthorized: user token required"})
             user_id, is_admin = auth
@@ -632,6 +689,68 @@ class H(BaseHTTPRequestHandler):
                     payload = dict(cleaned)
                     payload.update({"project_id": project_id, "brand_id": str(brand_id)})
                     jid = queue.enqueue(conn, user_id, "merge", payload,
+                                        brand_id=str(brand_id), project_id=project_id, is_admin=False)
+                    return self._send(201, {"job_id": str(jid), "status": "queued",
+                                            "project_id": project_id})
+                if path == "/edit":
+                    # Composed edit job (trim + zoom + text + captions +
+                    # music): enqueue only — ffmpeg runs in the worker,
+                    # never in this handler. One edit spec renders in a
+                    # single ffmpeg pass; ops apply in canonical order
+                    # (trim -> zoom -> text/captions -> music). The
+                    # source is never touched; output is a new
+                    # finished_video asset + render row. Poll GET /jobs
+                    # for the job payload, which the worker merges
+                    # render_id into on completion; download via
+                    # GET /renders/<render_id>/file. A render-sourced
+                    # edit reuses the source render's project/brand
+                    # (dub-style); an asset-sourced edit gets one fresh
+                    # project (synthesized blueprint).
+                    from app import edit_job as ej
+                    try:
+                        cleaned = ej.validate_edit_request(body)
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
+                    project_id = None
+                    brand_id = None
+                    with conn.cursor() as cur:
+                        s6.set_user_context(cur, user_id, False)
+                        if cleaned.get("video_render_id"):
+                            cur.execute("""SELECT project_id, brand_id FROM renders
+                                           WHERE id=%s AND user_id=%s""",
+                                        (cleaned["video_render_id"], user_id))
+                            row = cur.fetchone()
+                            if not row:
+                                return self._send(400, {"error": "video render not found for this user"})
+                            project_id, brand_id = str(row[0]), str(row[1])
+                        else:
+                            row = s6._check_asset_owner(cur, cleaned["video_asset_id"], user_id)
+                            if not row:
+                                return self._send(400, {"error": "video asset not found or not owned"})
+                            if row[2] not in ("video_clip", "finished_video"):
+                                return self._send(400, {"error": f"edit needs a video_clip or finished_video source asset, got kind={row[2]}"})
+                            if row[7] != "active":
+                                return self._send(400, {"error": f"video asset is not active (status={row[7]})"})
+                            brand_id = str(row[1])
+                        music_op = next((o for o in cleaned["ops"] if o["op"] == "music"), None)
+                        if music_op:
+                            row = s6._check_asset_owner(cur, music_op["music_asset_id"], user_id)
+                            if not row:
+                                return self._send(400, {"error": "music asset not found or not owned"})
+                            if row[2] != "audio":
+                                return self._send(400, {"error": f"edit music needs an audio asset, got kind={row[2]}"})
+                            if row[7] != "active":
+                                return self._send(400, {"error": f"music asset is not active (status={row[7]}) — activate it via POST /assets/<id>/activate first"})
+                    conn.rollback()
+                    if project_id is None:
+                        brand_id = brand_id or _resolve_swap_brand(conn, user_id, body.get("brand_id"))
+                        blueprint = ej.build_edit_blueprint()
+                        proj = s6.create_project(conn, user_id, brand_id, blueprint,
+                                                 [cleaned.get("video_asset_id")])
+                        project_id = proj["project_id"]
+                    payload = dict(cleaned)
+                    payload.update({"project_id": project_id, "brand_id": str(brand_id)})
+                    jid = queue.enqueue(conn, user_id, "edit", payload,
                                         brand_id=str(brand_id), project_id=project_id, is_admin=False)
                     return self._send(201, {"job_id": str(jid), "status": "queued",
                                             "project_id": project_id})

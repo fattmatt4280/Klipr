@@ -83,6 +83,54 @@ def probe_has_audio(path, ffprobe="ffprobe"):
         return False
 
 
+def probe_video_info(path, ffprobe="ffprobe"):
+    """Full video info for one local file, via a single ffprobe call.
+
+    Returns a dict: duration_sec (float or None), width/height (int or
+    None), fps (float or None), video_codec (str or None), has_audio
+    (bool), audio_codec (str or None), format (str or None). Returns
+    None when ffprobe fails outright (file missing/corrupt). This is
+    the one stream-level probe — probe_duration/probe_has_audio above
+    stay the cheap field probes; callers that need resolution/fps use
+    this instead of adding their own ffprobe call elsewhere.
+    """
+    res = _run([ffprobe, "-v", "error", "-show_streams", "-show_format",
+                "-of", "json", path], timeout=30)
+    if res.returncode != 0:
+        return None
+    try:
+        data = json.loads(res.stdout or "{}")
+    except (TypeError, ValueError):
+        return None
+    streams = data.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    fmt = data.get("format") or {}
+    fps = None
+    if video:
+        raw = video.get("avg_frame_rate") or video.get("r_frame_rate") or ""
+        try:
+            num, den = raw.split("/", 1)
+            fps = float(num) / float(den) if float(den) else None
+        except (ValueError, ZeroDivisionError, AttributeError):
+            fps = None
+    duration = None
+    try:
+        duration = float(fmt.get("duration"))
+    except (TypeError, ValueError):
+        duration = None
+    return {
+        "duration_sec": duration,
+        "width": video.get("width") if video else None,
+        "height": video.get("height") if video else None,
+        "fps": fps,
+        "video_codec": video.get("codec_name") if video else None,
+        "has_audio": audio is not None,
+        "audio_codec": audio.get("codec_name") if audio else None,
+        "format": fmt.get("format_name"),
+    }
+
+
 def fit_factor(synth_sec, window_sec):
     """atempo factor to fit synthesized audio into its original window.
     Returns 1.0 when it already fits; >1 when it must be sped up,

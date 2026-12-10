@@ -100,6 +100,20 @@ def run_once():
             log_event(CONFIG.crm_log_path, "merge_done", user_id=str(user_id), job_id=str(jid),
                       kind=kind, render_id=out["render_id"])
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
+        elif kind == "edit":
+            # Composed edit job (trim + zoom + text + captions + music):
+            # one ffmpeg pass in the worker, never in the handler.
+            from app import edit_job as ej
+            out = ej.execute_edit(conn, get_storage(CONFIG), user_id, payload, job_id=jid)
+            queue.set_result(conn, jid, {"render_id": out["render_id"], "project_id": out["project_id"],
+                                         "asset_id": out["asset_id"], "file_path": out["file_path"],
+                                         "duration_sec": out["duration_sec"],
+                                         "video_render_id": out.get("video_render_id"),
+                                         "video_asset_id": out.get("video_asset_id"),
+                                         "ops": out.get("ops")})
+            log_event(CONFIG.crm_log_path, "edit_done", user_id=str(user_id), job_id=str(jid),
+                      kind=kind, render_id=out["render_id"])
+            log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         elif kind == "tiktok_draft":
             # TikTok Upload/draft (Shop Flow v1): token refresh, optional
             # hflip, chunked upload to the creator's inbox, external_posts
