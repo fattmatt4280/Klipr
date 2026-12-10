@@ -95,7 +95,8 @@ def run_once():
                                          "duration_sec": out["duration_sec"],
                                          "video_render_id": out.get("video_render_id"),
                                          "video_asset_id": out.get("video_asset_id"),
-                                         "audio_asset_id": out["audio_asset_id"], "mode": out["mode"]})
+                                         "audio_asset_id": out["audio_asset_id"], "mode": out["mode"],
+                                         "pad_video": out.get("pad_video", False)})
             log_event(CONFIG.crm_log_path, "merge_done", user_id=str(user_id), job_id=str(jid),
                       kind=kind, render_id=out["render_id"])
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
