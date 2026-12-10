@@ -52,6 +52,19 @@ class Config:
     tiktok_client_key: str = os.environ.get("TIKTOK_CLIENT_KEY", "")
     tiktok_client_secret: str = os.environ.get("TIKTOK_CLIENT_SECRET", "")
     tiktok_redirect_uri: str = os.environ.get("TIKTOK_REDIRECT_URI", "")
+    # Wan 3.0 video generation (app/wan.py, POST /wan/generate):
+    # standard model wan3.0-video via a Qwen Cloud pay-as-you-go API
+    # key (home.qwencloud.com). WAN_API_KEY lives in VPS env only and
+    # is never returned to the browser or logged. WAN_BASE_URL is the
+    # Qwen Cloud video API base for the key's region — the key only
+    # works against its own region's host (Singapore default;
+    # us-east-1.maas.qwencloudapi.com for a US-region key). Without
+    # the key the server reports not-configured and /wan/generate
+    # 400s instead of enqueueing. The model, endpoint and key must
+    # all belong to the same region; cross-region calls 401.
+    wan_api_key: str = os.environ.get("WAN_API_KEY", "")
+    wan_base_url: str = os.environ.get(
+        "WAN_BASE_URL", "https://ap-southeast-1.maas.qwencloudapi.com/api/v1")
     billing_enabled: bool = _bool(os.environ.get("KLIPR_BILLING_ENABLED"), False)
     crm_log_path: str = os.environ.get("KLIPR_CRM_LOG", "crm/events.jsonl")
     auth_token_file: str = os.environ.get("KLIPR_AUTH_TOKEN_FILE", ".klipr_admin_token")

@@ -114,6 +114,38 @@ def run_once():
             log_event(CONFIG.crm_log_path, "edit_done", user_id=str(user_id), job_id=str(jid),
                       kind=kind, render_id=out["render_id"])
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
+        elif kind == "wan_video":
+            # Wan 3.0 video generation (Qwen Cloud): create the async
+            # task, poll to completion, download the MP4, store it as
+            # a finished_video asset + render row. Terminal Wan
+            # errors (not-configured / invalid-request / task-failed)
+            # fail the job outright — retrying them is pointless, they
+            # only change when Matt acts (adds the key, fixes the
+            # request, changes the prompt/images). Transient errors
+            # (api-error / timeout / download-failed) keep the normal
+            # retry path via the outer except — a retry resumes the
+            # stored wan_task_id instead of creating (and billing) a
+            # second task.
+            from app import wan as wn
+            try:
+                out = wn.execute_wan_video(conn, get_storage(CONFIG), user_id, payload, job_id=jid)
+            except wn.WanError as e:
+                queue.set_result(conn, jid, {"kind": e.kind, "error": e.message})
+                if e.kind in (wn.KIND_NOT_CONFIGURED, wn.KIND_INVALID_REQUEST,
+                              wn.KIND_TASK_FAILED):
+                    _fail_now(conn, jid, e.message)
+                    print(f"failed terminal {jid}: {e}"); return False
+                raise
+            queue.set_result(conn, jid, {"render_id": out["render_id"], "project_id": out["project_id"],
+                                         "asset_id": out["asset_id"], "file_path": out["file_path"],
+                                         "duration_sec": out["duration_sec"],
+                                         "task_id": out["task_id"], "model": out["model"],
+                                         "usage": out.get("usage")})
+            log_event(CONFIG.crm_log_path, "wan_video_done", user_id=str(user_id), job_id=str(jid),
+                      kind=kind, render_id=out["render_id"], task_id=out["task_id"],
+                      model=out["model"], duration_sec=out["duration_sec"],
+                      usage=out.get("usage"))
+            log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         elif kind == "tiktok_draft":
             # TikTok Upload/draft (Shop Flow v1): token refresh, optional
             # hflip, chunked upload to the creator's inbox, external_posts

@@ -431,7 +431,7 @@ class H(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         # Step 6 writes: user token only
-        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip", "/merge", "/edit", "/tiktok/draft", "/tiktok/oauth/authorize") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
+        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip", "/merge", "/edit", "/wan/generate", "/tiktok/draft", "/tiktok/oauth/authorize") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
             auth = self._auth_user()
             if not auth: return self._send(401, {"error": "unauthorized: user token required"})
             user_id, is_admin = auth
@@ -770,6 +770,53 @@ class H(BaseHTTPRequestHandler):
                                         brand_id=str(brand_id), project_id=project_id, is_admin=False)
                     return self._send(201, {"job_id": str(jid), "status": "queued",
                                             "project_id": project_id})
+                if path == "/wan/generate":
+                    # Wan 3.0 video generation (standard wan3.0-video
+                    # via Qwen Cloud): enqueue only — the create /
+                    # poll / download runs in the worker, never in
+                    # this handler. One fresh project per request
+                    # (synthesized blueprint) so the render row has a
+                    # project_id. Prompt + optional first-frame /
+                    # reference images from the caller's own library
+                    # assets (photo or reference_image, active). Poll
+                    # GET /jobs for the job payload, which the worker
+                    # merges render_id into on completion; download
+                    # via GET /renders/<render_id>/file. 400 "not
+                    # configured" when the API key is missing — never
+                    # 404 (the frontend reads 404 as "not deployed").
+                    from app import wan as wn
+                    try:
+                        cleaned = wn.validate_wan_request(body)
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
+                    if not CONFIG.wan_api_key:
+                        return self._send(400, {"error": "Wan video is not configured on this server — the API key still needs adding."})
+                    with conn.cursor() as cur:
+                        s6.set_user_context(cur, user_id, False)
+                        for aid in ([cleaned["first_frame_asset_id"], cleaned["last_frame_asset_id"]]
+                                    + cleaned["reference_image_asset_ids"]):
+                            if not aid:
+                                continue
+                            row = s6._check_asset_owner(cur, aid, user_id)
+                            if not row:
+                                return self._send(400, {"error": f"image asset not found or not owned: {aid}"})
+                            if row[2] not in wn.IMAGE_ASSET_KINDS:
+                                return self._send(400, {"error": f"wan images need a photo or reference_image asset, got kind={row[2]} for asset {aid}"})
+                            if row[7] != "active":
+                                return self._send(400, {"error": f"image asset is not active (status={row[7]}): {aid}"})
+                    conn.rollback()
+                    brand_id = _resolve_swap_brand(conn, user_id, body.get("brand_id"))
+                    image_asset_ids = [a for a in ([cleaned["first_frame_asset_id"], cleaned["last_frame_asset_id"]]
+                                                   + cleaned["reference_image_asset_ids"]) if a]
+                    blueprint = wn.build_wan_blueprint()
+                    proj = s6.create_project(conn, user_id, brand_id, blueprint, image_asset_ids)
+                    project_id = proj["project_id"]
+                    payload = dict(cleaned)
+                    payload.update({"project_id": project_id, "brand_id": str(brand_id)})
+                    jid = queue.enqueue(conn, user_id, "wan_video", payload,
+                                        brand_id=str(brand_id), project_id=project_id, is_admin=False)
+                    return self._send(201, {"job_id": str(jid), "status": "queued",
+                                            "project_id": project_id, "model": wn.WAN_MODEL})
                 if path == "/tiktok/oauth/authorize":
                     # Login Kit authorize URL (video.upload scope). The
                     # VPS builds it from its own env (client_key +
