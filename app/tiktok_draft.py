@@ -476,19 +476,39 @@ def connection_status(conn, user_id, config, client=None):
     the frontend's getTikTokConnection reads). connected is true only
     when a refresh token is stored and not yet expired — the worker
     refreshes the access token on demand, so an expired access token
-    alone does not disconnect the account."""
+    alone does not disconnect the account.
+
+    This is a read-only report, so it degrades instead of raising:
+    a DB hiccup reading the stored connection or the drafts count
+    reports "not connected / 0 used" (and logs the traceback) instead
+    of 500ing the app's Post screen. 2026-12-09: the live check
+    surfaced a bare "tuple index out of range" instead of a clean
+    not-configured state. The send path keeps its own strict reads —
+    only this report degrades. A naive expiry from the DB (timestamp
+    without tz) is read as UTC rather than crashing the compare."""
     import datetime
+    import traceback
     client = client or _client_from_config(config)
     configured = bool(client.configured)
-    row = load_connection(conn, user_id) if configured else None
+    try:
+        row = load_connection(conn, user_id) if configured else None
+    except Exception:
+        traceback.print_exc()
+        row = None
     connected = False
     handle = None
     if row and row.get("refresh_token"):
         exp = row.get("refresh_expires_at")
+        if exp is not None and getattr(exp, "tzinfo", None) is None:
+            exp = exp.replace(tzinfo=datetime.timezone.utc)
         if exp is None or exp > datetime.datetime.now(datetime.timezone.utc):
             connected = True
             handle = row.get("display_name")
-    used = drafts_used_today(conn, user_id)
+    try:
+        used = drafts_used_today(conn, user_id)
+    except Exception:
+        traceback.print_exc()
+        used = 0
     return {"deployed": True, "configured": configured, "connected": connected,
             "handle": handle, "drafts_used_today": used,
             "drafts_remaining": max(0, TIKTOK_DRAFT_DAILY_LIMIT - used)}

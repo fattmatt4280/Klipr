@@ -88,6 +88,8 @@ class FakeCursor:
             return
         if s.startswith("SELECT open_id, display_name, access_token"):
             (uid,) = params
+            if self.conn.fail_connections:
+                raise RuntimeError("boom: connections read failed")
             row = self.conn.connections.get(uid)
             self._row = tuple(row) if row else None
             return
@@ -106,6 +108,8 @@ class FakeCursor:
             return
         if s.startswith("SELECT count(*) FROM external_posts"):
             (uid,) = params
+            if self.conn.fail_count:
+                raise RuntimeError("boom: drafts count failed")
             cutoff = NOW - datetime.timedelta(hours=24)
             n = sum(1 for p in self.conn.posts
                     if p[1] == uid and p[4] == "tiktok" and p[7] == "api"
@@ -148,6 +152,10 @@ class FakeConn:
         self.posts = posts if posts is not None else []
         self.saved = []
         self.commits = 0
+        # Fault injection for the status-degrade tests: fail the
+        # connection read or the drafts-count read outright.
+        self.fail_connections = False
+        self.fail_count = False
 
     def cursor(self):
         return FakeCursor(self)
@@ -492,6 +500,55 @@ class TestConnectionStatus(unittest.TestCase):
         self.assertFalse(st["connected"])
         self.assertIsNone(st["handle"])
 
+    def test_status_degrades_when_drafts_count_raises(self):
+        # 2026-12-09: the live Post screen showed a bare "tuple index
+        # out of range" instead of a clean not-configured state. A
+        # failing drafts count must degrade to 0 used, never 500 the
+        # status check — even unconfigured, where the count is the only
+        # DB touch.
+        class Cfg:
+            tiktok_client_key = ""
+            tiktok_client_secret = ""
+            tiktok_redirect_uri = ""
+            public_base_url = ""
+        conn = FakeConn()
+        conn.fail_count = True
+        st = td.connection_status(conn, str(uuid.uuid4()), Cfg())
+        self.assertEqual(st, {"deployed": True, "configured": False, "connected": False,
+                              "handle": None, "drafts_used_today": 0, "drafts_remaining": 5})
+
+    def test_status_degrades_when_connection_load_raises(self):
+        class Cfg:
+            tiktok_client_key = "ck"
+            tiktok_client_secret = "cs"
+            tiktok_redirect_uri = "https://x.example/cb"
+            public_base_url = ""
+        with tempfile.TemporaryDirectory() as tmp:
+            u1, b1, r1, path, conn, storage, payload = _setup(tmp)
+            conn.fail_connections = True
+            st = td.connection_status(conn, u1, Cfg())
+        self.assertTrue(st["configured"])
+        self.assertFalse(st["connected"])
+        self.assertIsNone(st["handle"])
+        self.assertEqual(st["drafts_used_today"], 0)
+
+    def test_status_reads_naive_refresh_expiry_as_utc(self):
+        # A timestamp-without-tz expiry must not crash the compare
+        # (naive vs aware TypeError would 500 the check the same way).
+        class Cfg:
+            tiktok_client_key = "ck"
+            tiktok_client_secret = "cs"
+            tiktok_redirect_uri = "https://x.example/cb"
+            public_base_url = ""
+        with tempfile.TemporaryDirectory() as tmp:
+            u1, b1, r1, path, conn, storage, payload = _setup(tmp)
+            conn.connections[u1][5] = datetime.datetime.now() + datetime.timedelta(days=300)
+            st = td.connection_status(conn, u1, Cfg())
+            self.assertTrue(st["connected"])
+            conn.connections[u1][5] = datetime.datetime.now() - datetime.timedelta(days=1)
+            st = td.connection_status(conn, u1, Cfg())
+        self.assertFalse(st["connected"])
+
 
 class TestRecordExternalPostFlip(unittest.TestCase):
     def test_flip_and_ads_only_round_trip_on_the_row(self):
@@ -555,6 +612,17 @@ class TestServerRouteWiring(unittest.TestCase):
         cb = src[src.index('if path == "/tiktok/oauth/callback":'):]
         cb = cb[:cb.index('if path == "/tiktok/status":')]
         self.assertNotIn("_auth_user()", cb)
+
+    def test_status_handler_logs_traceback_and_hides_raw_error(self):
+        # 2026-12-09: the Post screen showed the raw "tuple index out
+        # of range" repr. The handler must log the traceback to the
+        # server log and return a plain message to the app.
+        src = self._server()
+        st = src[src.index('if path == "/tiktok/status":'):]
+        st = st[:st.index('if path == "/edit/options":')]
+        self.assertIn("traceback.print_exc()", st)
+        self.assertIn('"TikTok status check failed"', st)
+        self.assertNotIn('{"error": str(e)}', st)
 
     def test_patch_handler_is_owner_checked_and_narrow(self):
         src = self._server()
