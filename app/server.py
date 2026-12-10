@@ -17,6 +17,10 @@ Step 6 (user token ONLY, never the admin token, never client-supplied user_id):
   worker with yt-dlp, NO own-content attestation, per Matt 2026-11-28),
   POST /clip (clipping lane: cut moments into 9:16 shorts; enqueues a
   clip_cut job; user token only),
+  POST /merge (server-side merge: put a voiceover audio asset onto a
+  finished render or video asset; enqueues a merge job; user token
+  only. Replaces the video's audio, video stream copied, source
+  untouched — the dub's mux, exposed as an endpoint),
   GET /swap-source/<job_id>/<chunk> (public, HMAC-signed + expiring —
   serves staged swap chunks to OpenRouter; no bearer token),
   POST /external_posts, GET /external_posts,
@@ -354,7 +358,7 @@ class H(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         # Step 6 writes: user token only
-        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip", "/tiktok/draft", "/tiktok/oauth/authorize") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
+        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip", "/merge", "/tiktok/draft", "/tiktok/oauth/authorize") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
             auth = self._auth_user()
             if not auth: return self._send(401, {"error": "unauthorized: user token required"})
             user_id, is_admin = auth
@@ -561,6 +565,69 @@ class H(BaseHTTPRequestHandler):
                     return self._send(201, {"job_id": str(jid), "status": "queued",
                                             "project_id": project_id,
                                             "shorts": len(moments)})
+                if path == "/merge":
+                    # Server-side merge (voice + video): enqueue only —
+                    # ffmpeg runs in the worker, never in this handler.
+                    # The editor uploads the voiceover once as an audio
+                    # asset (POST /assets, kind="audio", then activate),
+                    # then names the video (a finished render_id or a
+                    # video asset_id) and the audio_asset_id here. The
+                    # worker fits the audio to the video duration and
+                    # muxes through the dub's mux_dub — the new audio
+                    # REPLACES the video's original audio, the video
+                    # stream is copied, and the source is never touched.
+                    # Poll GET /jobs for the job payload, which the
+                    # worker merges render_id into on completion;
+                    # download via GET /renders/<render_id>/file.
+                    # A render-sourced merge reuses the source render's
+                    # project/brand (dub-style); an asset-sourced merge
+                    # gets one fresh project (synthesized blueprint).
+                    from app import merge as mg
+                    try:
+                        cleaned = mg.validate_merge_request(body)
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
+                    project_id = None
+                    brand_id = None
+                    with conn.cursor() as cur:
+                        s6.set_user_context(cur, user_id, False)
+                        if cleaned.get("video_render_id"):
+                            cur.execute("""SELECT project_id, brand_id FROM renders
+                                           WHERE id=%s AND user_id=%s""",
+                                        (cleaned["video_render_id"], user_id))
+                            row = cur.fetchone()
+                            if not row:
+                                return self._send(400, {"error": "video render not found for this user"})
+                            project_id, brand_id = str(row[0]), str(row[1])
+                        else:
+                            row = s6._check_asset_owner(cur, cleaned["video_asset_id"], user_id)
+                            if not row:
+                                return self._send(400, {"error": "video asset not found or not owned"})
+                            if row[2] not in ("video_clip", "finished_video"):
+                                return self._send(400, {"error": f"merge needs a video_clip or finished_video source asset, got kind={row[2]}"})
+                            if row[7] != "active":
+                                return self._send(400, {"error": f"video asset is not active (status={row[7]})"})
+                            brand_id = str(row[1])
+                        row = s6._check_asset_owner(cur, cleaned["audio_asset_id"], user_id)
+                        if not row:
+                            return self._send(400, {"error": "audio asset not found or not owned"})
+                        if row[2] != "audio":
+                            return self._send(400, {"error": f"merge needs an audio asset, got kind={row[2]}"})
+                        if row[7] != "active":
+                            return self._send(400, {"error": f"audio asset is not active (status={row[7]}) — activate it via POST /assets/<id>/activate first"})
+                    conn.rollback()
+                    if project_id is None:
+                        brand_id = brand_id or _resolve_swap_brand(conn, user_id, body.get("brand_id"))
+                        blueprint = mg.build_merge_blueprint()
+                        proj = s6.create_project(conn, user_id, brand_id, blueprint,
+                                                 [cleaned["video_asset_id"], cleaned["audio_asset_id"]])
+                        project_id = proj["project_id"]
+                    payload = dict(cleaned)
+                    payload.update({"project_id": project_id, "brand_id": str(brand_id)})
+                    jid = queue.enqueue(conn, user_id, "merge", payload,
+                                        brand_id=str(brand_id), project_id=project_id, is_admin=False)
+                    return self._send(201, {"job_id": str(jid), "status": "queued",
+                                            "project_id": project_id})
                 if path == "/tiktok/oauth/authorize":
                     # Login Kit authorize URL (video.upload scope). The
                     # VPS builds it from its own env (client_key +
