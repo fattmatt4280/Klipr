@@ -504,19 +504,83 @@ class RealFfmpegEditTests(unittest.TestCase):
 
 
 class McpManifestTests(unittest.TestCase):
-    def test_manifest_is_valid_json_with_five_tools(self):
+    def test_manifest_is_valid_json_with_six_tools(self):
         manifest_path = ROOT / "app" / "mcp_tools.json"
         with open(manifest_path) as f:
             manifest = json.load(f)
-        self.assertEqual(manifest["version"], "v1")
+        self.assertEqual(manifest["version"], "v2")
         names = [t["name"] for t in manifest["tools"]]
         self.assertEqual(names, ["edit_list_options", "edit_video_info",
-                                 "edit_submit", "edit_job_status",
+                                 "edit_submit", "wan_generate",
+                                 "edit_job_status",
                                  "edit_download_result"])
         for tool in manifest["tools"]:
             self.assertTrue(tool["description"], tool["name"])
             self.assertIn("inputSchema", tool)
             self.assertIn("endpoint", tool)
+
+    def test_wan_generate_schema_matches_validator(self):
+        """The wan_generate manifest entry must match the real
+        POST /wan/generate contract (app/wan.py): same fields,
+        same limits, same defaults — 720P, not the API's 1080P."""
+        from app import wan as wn
+        manifest_path = ROOT / "app" / "mcp_tools.json"
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+        tool = next(t for t in manifest["tools"] if t["name"] == "wan_generate")
+        self.assertEqual(tool["endpoint"], {"method": "POST",
+                                            "path": "/wan/generate"})
+        schema = tool["inputSchema"]
+        self.assertEqual(schema["required"], ["prompt"])
+        self.assertEqual(schema["type"], "object")
+        props = schema["properties"]
+        # Every field the validator accepts is in the schema, with
+        # the validator's own limits and defaults.
+        duration = props["duration"]
+        self.assertEqual((duration["minimum"], duration["maximum"],
+                          duration["default"]),
+                         (wn.MIN_DURATION_SEC, wn.MAX_DURATION_SEC,
+                          wn.DEFAULT_DURATION_SEC))
+        resolution = props["resolution"]
+        self.assertEqual(sorted(resolution["enum"]), sorted(wn.RESOLUTIONS))
+        self.assertEqual(resolution["default"], wn.DEFAULT_RESOLUTION)
+        self.assertEqual(resolution["default"], "720P")
+        ratio = props["ratio"]
+        self.assertEqual(sorted(ratio["enum"]), sorted(wn.RATIOS))
+        self.assertEqual(ratio["default"], wn.DEFAULT_RATIO)
+        self.assertEqual(props["audio"]["default"], True)
+        self.assertEqual(props["watermark"]["default"], False)
+        self.assertEqual(props["prompt_extend"]["default"], True)
+        self.assertEqual(props["seed"]["default"], -1)
+        refs = props["reference_image_asset_ids"]
+        self.assertEqual(refs["maxItems"], wn.MAX_REFERENCE_IMAGES)
+        self.assertEqual(refs["items"]["format"], "uuid")
+        self.assertEqual(props["first_frame_asset_id"]["format"], "uuid")
+        self.assertEqual(props["last_frame_asset_id"]["format"], "uuid")
+        # The description names Wan as the MCP video path (not Veo),
+        # and polling/download reuse the shared job tools.
+        self.assertIn("Wan 3.0", tool["description"])
+        self.assertIn("Veo", tool["description"])
+        self.assertIn("edit_job_status", tool["returns"])
+        self.assertIn("edit_download_result", tool["returns"])
+        # Bodies built from the schema's own defaults validate, in
+        # all three modes.
+        defaults = {k: v["default"] for k, v in props.items()
+                    if "default" in v}
+        cleaned = wn.validate_wan_request({"prompt": "a cat", **defaults})
+        self.assertEqual((cleaned["mode"], cleaned["resolution"],
+                          cleaned["duration"]), ("text", "720P", 5))
+        ref_id = "11111111-1111-1111-1111-111111111111"
+        cleaned = wn.validate_wan_request(
+            {"prompt": "a cat", "reference_image_asset_ids": [ref_id],
+             **defaults})
+        self.assertEqual(cleaned["mode"], "reference")
+        cleaned = wn.validate_wan_request(
+            {"prompt": "a cat", "first_frame_asset_id": ref_id, **defaults})
+        self.assertEqual(cleaned["mode"], "first_frame")
+        # Static wiring: the endpoint path really exists in server.py.
+        server_src = (ROOT / "app" / "server.py").read_text()
+        self.assertIn('"/wan/generate"', server_src)
 
     def test_edit_submit_schema_matches_validator(self):
         manifest_path = ROOT / "app" / "mcp_tools.json"
