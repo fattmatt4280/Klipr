@@ -7,7 +7,7 @@ Oct 25, 2026 · @Matt
 Klipr turns a few photos or raw clips into a finished, post-ready short video, using a template for each content type. It merges a generation studio (avatars, scenes, b-roll) with a CapCut-style editor, so users can auto-edit first and fine-tune second.
 
 - **Who it's for:** creators running one or more accounts. That includes tattoo artists, UGC creators, small brands, and personal brands.
-- **First user:** Matt, across Shyftd.ink, fattmatt444, FridgeSpy, Budder Buddy, and The Quiet Discipline.
+- **First user:** Matt, across Shyftd.ink, fattmatt.sr, FridgeSpy, Budder Buddy, and The Quiet Discipline.
 - **Strategy:** build it as a module inside DreamOps Command Center on the VPS, test it on real accounts, then repackage it as a standalone public app. Every decision is made as if multi-tenant from day one, so shipping is a repackage, not a rewrite.
 - **Problem it solves:** raw footage posted with no edits, sound, or b-roll underperforms. Klipr makes the edited version the default output.
 
@@ -288,6 +288,7 @@ Users point at what to change and say how, in plain words.
 - **Instruction field:** fill-in prompts like "Swap \_\_\_ with \_\_\_" or "Change \_\_\_ to \_\_\_," plus free text. The edit applies only inside the highlighted area.
 - **Background swap:** replace the background behind a person or product with a scene from the library, an upload, or a generated one. Lighting and edges are matched.
 - **Character swap:** replace a person in a photo or video with one of the user's own avatars, or with a fictional or generated character. Swapping in any real person requires that person's consent record, same rule as avatars.
+- **TikTok Shop swap:** paste a TikTok Shop product link (the link's own `og_info` auto-fills title + product photo, client-side, no API), pick a character, pick an already-proven base clip from the library, and swap the character in — keeping the product in their hands. The Shop product link is attached in the TikTok app at post time, never in Klipr. Prompt: `LOVABLE-PROMPT-tiktok-shop-swap.md`; library table: `base_clips` (`db/seed-shop-base-clips.sql`).
 - **Object edits:** remove, recolor, restyle, or add an object inside the highlight.
 - **Every AI edit is non-destructive:** it becomes a new layer in the EDL with before and after toggles, and it can be undone or regenerated.
 

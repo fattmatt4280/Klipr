@@ -82,6 +82,67 @@ class VideoAdapter:
                    "-c", "copy", "-movflags", "+faststart", out]
             subprocess.run(cmd, check=True, capture_output=True, text=True)
         return out
+    # --- Effects v1 (Contabo FFmpeg, app/effects.py drives these) ---
+    # Plain ffmpeg filters only, CPU-friendly, no ML, no new deps.
+    # Provenance: collage is the E-009 demo recipe (demo/e9/build_collage.sh:
+    # centre-crop strips + hstack, 1080x1920, no audio); glitch is the E-002
+    # bible recipe (clean most of the time, brief RGB-split + noise bursts).
+    GLITCH_INTENSITY = {"low": (4, 10), "medium": (8, 18), "high": (14, 30)}
+    def collage(self, sources, out, duration):
+        """2-4 video clips side by side in vertical strips, all playing at
+        once, 1080x1920 30fps, no audio. Each clip is centre-cropped to its
+        strip (scale-to-cover then crop, same as the E-009 demo) and trimmed
+        to `duration` seconds. Returns out."""
+        import subprocess
+        if not (2 <= len(sources) <= 4):
+            raise ValueError(f"collage needs 2-4 sources, got {len(sources)}")
+        duration = float(duration)
+        n = len(sources)
+        strip_w = 1080 // n
+        cmd = ["ffmpeg", "-y", "-v", "error"]
+        for src in sources:
+            cmd += ["-t", str(duration), "-i", src]
+        parts = []
+        for i in range(n):
+            parts.append(f"[{i}:v]fps=30,scale={strip_w}:1920:force_original_aspect_ratio=increase,"
+                         f"crop={strip_w}:1920,setsar=1[s{i}]")
+        parts.append("".join(f"[s{i}]" for i in range(n)) + f"hstack=inputs={n}[v]")
+        cmd += ["-filter_complex", ";".join(parts),
+                "-map", "[v]", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart", out]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        return out
+    def glitch(self, src, out, duration, intensity="medium", burst_every=3.0, burst_len=0.5):
+        """One clip, clean most of the time, brief glitch bursts: RGB channel
+        split (rgbashift) + static noise, gated by an overlay enable
+        expression so the glitched branch only shows during bursts.
+        1080x1920 30fps, no audio. Returns out."""
+        import subprocess
+        duration = float(duration)
+        burst_every = float(burst_every)
+        burst_len = float(burst_len)
+        shift, noise = self.GLITCH_INTENSITY.get(intensity, self.GLITCH_INTENSITY["medium"])
+        starts = []
+        t = burst_every
+        while t < duration:
+            starts.append(t)
+            t += burst_every
+        if not starts:
+            # Clip too short for a full gap: one burst anyway, else the
+            # effect would be a silent clean re-encode.
+            starts = [0.5] if duration > 1.0 else [0.0]
+        enable = "+".join(
+            f"between(t,{s:.2f},{min(s + burst_len, duration):.2f})" for s in starts)
+        fc = (f"[0:v]fps=30,scale=1080:1920,setsar=1,split=2[base][g];"
+              f"[g]rgbashift=rh={shift}:rv=0:gh={-shift}:gv=0:bh=0:bv=0,"
+              f"noise=alls={noise}:allf=t+u,format=yuv420p[gl];"
+              f"[base][gl]overlay=0:0:enable='{enable}'[v]")
+        cmd = ["ffmpeg", "-y", "-v", "error", "-t", str(duration), "-i", src,
+               "-filter_complex", fc,
+               "-map", "[v]", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+               "-movflags", "+faststart", out]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        return out
 
 class AvatarAdapter:
     def __init__(self, router): self.router = router

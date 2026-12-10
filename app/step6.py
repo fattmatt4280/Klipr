@@ -108,25 +108,139 @@ def upload_asset(conn, storage, user_id, brand_id, kind, category, source_origin
     return {"id": str(row[0]), "status": row[1], "storage_path": row[2], "hash_sha256": row[3], "reactivated": False}
 
 
+def store_imported_asset(conn, storage, user_id, brand_id, kind, filename, file_path,
+                         mime, width=None, height=None, duration=None, description=None):
+    """Store a file the worker downloaded (media_fetch) as a quarantined asset.
+
+    Same storage path and dedup behaviour as upload_asset, but takes a
+    local file instead of base64, and records width/height/duration/
+    description, which upload_asset does not.
+    Enum values are the existing ones only (see app/media_fetch.py):
+    category='source_video', source_origin='authentic',
+    production_method='original'. On any failure the transaction is
+    rolled back and a newly stored file is removed, so no partial
+    active asset is left behind.
+    """
+    if kind not in ALLOWED_KINDS:
+        raise ValueError(f"invalid kind: {kind}")
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        raise ValueError("invalid filename")
+    if not os.path.exists(file_path):
+        raise ValueError("imported file not found on disk")
+    with open(file_path, "rb") as f:
+        file_bytes = f.read()
+    if not file_bytes:
+        raise ValueError("empty file")
+    file_hash = hashlib.sha256(file_bytes).hexdigest()
+    rel_path = None
+    try:
+        with conn.cursor() as cur:
+            set_user_context(cur, user_id, False)
+            if not _check_brand(cur, brand_id, user_id):
+                raise ValueError("brand not found or not owned by this user")
+            # Duplicate-hash dedup (2026-11-26): re-importing the same link
+            # must NOT create a second row. The unique index
+            # assets_active_hash_unique only fires on activation, so a
+            # second quarantined row with the same hash used to be created
+            # and then fail to activate with "duplicate active hash".
+            # Return the existing live row instead, so the job's asset_id
+            # is the one that can actually be activated / used.
+            cur.execute("SELECT id, storage_path, status FROM assets WHERE user_id=%s AND brand_id=%s AND hash_sha256=%s AND status IN ('active', 'quarantined')",
+                        (user_id, brand_id, file_hash))
+            live = cur.fetchone()
+            if live:
+                if live[2] == "quarantined":
+                    cur.execute("""UPDATE assets SET description=%s, width=%s,
+                                   height=%s, duration=%s WHERE id=%s
+                                   RETURNING id, status, storage_path, hash_sha256""",
+                                (description, width, height, duration, live[0]))
+                    row = cur.fetchone()
+                    # UPDATE ... RETURNING is (id, status, storage_path, hash).
+                    conn.commit()
+                    return {"id": str(row[0]), "status": row[1], "storage_path": row[2],
+                            "hash_sha256": row[3], "reactivated": False, "duplicate": True}
+                # SELECT is (id, storage_path, status, hash) — map explicitly.
+                conn.commit()
+                return {"id": str(live[0]), "status": live[2], "storage_path": live[1],
+                        "hash_sha256": file_hash, "reactivated": False, "duplicate": True}
+            cur.execute("SELECT id, storage_path, status FROM assets WHERE user_id=%s AND brand_id=%s AND hash_sha256=%s AND status='archived'",
+                        (user_id, brand_id, file_hash))
+            archived = cur.fetchone()
+            if archived:
+                cur.execute("""UPDATE assets SET status='quarantined', description=%s,
+                               width=%s, height=%s, duration=%s WHERE id=%s
+                               RETURNING id, status, storage_path, hash_sha256""",
+                            (description, width, height, duration, archived[0]))
+                row = cur.fetchone()
+                conn.commit()
+                return {"id": str(row[0]), "status": row[1], "storage_path": row[2],
+                        "hash_sha256": row[3], "reactivated": True, "duplicate": False}
+            rel_path = storage.put(str(user_id), str(brand_id), kind, filename, file_path)
+            cur.execute("""INSERT INTO assets (user_id, brand_id, type, storage_path, kind, category,
+                           source_origin, production_method, hash_sha256, mime, status,
+                           width, height, duration, description)
+                           VALUES (%s,%s,%s,%s,%s,'source_video','authentic','original',%s,%s,'quarantined',%s,%s,%s,%s)
+                           RETURNING id, status, storage_path, hash_sha256""",
+                        (user_id, brand_id, kind, rel_path, kind, file_hash, mime,
+                         width, height, duration, description))
+            row = cur.fetchone()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        if rel_path:
+            try:
+                os.remove(storage.get_path(rel_path))
+            except Exception:
+                pass
+        raise
+    return {"id": str(row[0]), "status": row[1], "storage_path": row[2],
+            "hash_sha256": row[3], "reactivated": False, "duplicate": False}
+
+
 def activate_asset(conn, user_id, asset_id):
+    """Activate a quarantined asset. Idempotent, and duplicate-aware
+    (2026-11-26, duplicate-active-hash fix):
+    - already active -> return it, success, no error (re-activating
+      after a re-import must not fail);
+    - another asset with the same user+brand+hash is already active
+      (a legacy duplicate row created before the store dedup) ->
+      return THAT asset id as active, so the caller uses the live
+      row instead of failing with "duplicate active hash".
+    """
     with conn.cursor() as cur:
         set_user_context(cur, user_id, False)
         row = _check_asset_owner(cur, asset_id, user_id)
         if not row:
             raise ValueError("asset not found")
-        _id, _brand, _kind, category, source_origin, _method, _hash, status, _path = row
+        _id, brand_id, _kind, category, source_origin, _method, file_hash, status, _path = row
         if status == "active":
-            raise ValueError("asset already active")
+            return {"id": str(_id), "status": "active", "duplicate": False}
         if source_origin == "synthetic" and category in ("tattoo_documentation", "needle_to_skin"):
             raise ValueError("tattoo gate: synthetic assets can never be tattoo_documentation or needle_to_skin")
+        # Another live row with the same hash? Use it, don't fail.
+        cur.execute("SELECT id FROM assets WHERE user_id=%s AND brand_id=%s AND hash_sha256=%s AND status='active' AND id<>%s",
+                    (user_id, brand_id, file_hash, asset_id))
+        existing = cur.fetchone()
+        if existing:
+            conn.commit()
+            return {"id": str(existing[0]), "status": "active", "duplicate": True}
         try:
             cur.execute("UPDATE assets SET status='active' WHERE id=%s RETURNING id, status", (asset_id,))
             out = cur.fetchone()
-        except Exception as e:
+        except Exception:
+            # Race / legacy duplicate: fall back to the live row.
             conn.rollback()
-            raise ValueError(f"activation failed (likely duplicate active hash): {e}")
+            with conn.cursor() as cur2:
+                set_user_context(cur2, user_id, False)
+                cur2.execute("SELECT id FROM assets WHERE user_id=%s AND brand_id=%s AND hash_sha256=%s AND status='active'",
+                             (user_id, brand_id, file_hash))
+                existing = cur2.fetchone()
+            if existing:
+                conn.commit()
+                return {"id": str(existing[0]), "status": "active", "duplicate": True}
+            raise ValueError("activation failed (likely duplicate active hash)")
     conn.commit()
-    return {"id": str(out[0]), "status": out[1]}
+    return {"id": str(out[0]), "status": out[1], "duplicate": False}
 
 
 def archive_asset(conn, user_id, asset_id):
@@ -278,30 +392,93 @@ def render_project(conn, storage, video_adapter, user_id, project_id):
             "duration_sec": sum(durations), "origin_composition": composition, "assets_rendered": len(active)}
 
 
-def record_external_post(conn, user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by="manual"):
+def _get_or_create_default_brand(cur, user_id):
+    """Earliest per-user "Default" brand row, created once if missing.
+
+    Mirrors the Default half of server._resolve_swap_brand (the /swap and
+    /clip brandless path): same lookup (earliest by created_at), same
+    INSERT, same name. Kept here so record_external_post can file a
+    brandless swap_ugc post without importing the HTTP layer — step6
+    must not import server (server imports step6). Runs inside the
+    caller's transaction; if the later INSERT fails and rolls back, the
+    row is simply recreated on the next call.
+    """
+    cur.execute("SELECT id FROM brands WHERE user_id=%s AND name=%s ORDER BY created_at ASC LIMIT 1",
+                (user_id, "Default"))
+    row = cur.fetchone()
+    if row:
+        return str(row[0])
+    cur.execute("INSERT INTO brands (user_id, name) VALUES (%s, %s) RETURNING id",
+                (user_id, "Default"))
+    return str(cur.fetchone()[0])
+
+
+ACQR_TAG_MAX_LEN = 200  # same cap as the voice field in swap.validate_swap_request
+
+
+def record_external_post(conn, user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by="manual",
+                         acqr_tag=None, source=None, flip=False, ads_only=False):
+    """Log a published post. acqr_tag (e.g. "acqr=ugc-...-fattmatt444") is
+    stored verbatim on the row when given; the column already exists in
+    the live DB (Supabase migration 20261128160107) and in db/schema.sql.
+
+    flip / ads_only (Shop Flow v1, TikTok draft worker): flip records
+    whether the posted video was horizontally flipped at posting time;
+    ads_only records whether it went out as Ads Only (always False for
+    a draft — the Ads Only gate blocks that path, and a draft can never
+    set Ads Only). Both columns were added by migration
+    db/migrations/20261130_tiktok_draft.sql; the INSERT lists them
+    after acqr_tag, so older fakes/tests that index columns 0-8 are
+    unaffected.
+
+    Brandless swap posts: when source == "swap_ugc" and no brand_id is
+    sent, the post is filed under the caller's per-user "Default" brand
+    (created once if missing, same as /swap) and the render check is
+    user-only — the render must belong to the caller, its brand does not
+    matter. Every other source still requires a brand the caller owns,
+    and the render must belong to that user/brand. A swap_ugc post whose
+    render belongs to someone else still fails.
+    """
     if platform not in ALLOWED_PLATFORMS:
         raise ValueError(f"invalid platform: {platform}")
     if posted_by not in ("manual", "muse", "api"):
         raise ValueError(f"invalid posted_by: {posted_by}")
     if not cta_keyword:
         raise ValueError("cta_keyword is required")
+    if acqr_tag is not None:
+        if not isinstance(acqr_tag, str):
+            raise ValueError("acqr_tag must be a string when given")
+        acqr_tag = acqr_tag.strip()
+        if not acqr_tag:
+            acqr_tag = None
+        elif len(acqr_tag) > ACQR_TAG_MAX_LEN:
+            raise ValueError(f"acqr_tag must be <= {ACQR_TAG_MAX_LEN} characters")
+    if not isinstance(flip, bool) or not isinstance(ads_only, bool):
+        raise ValueError("flip and ads_only must be booleans when given")
+    brandless_swap = (source == "swap_ugc" and not brand_id)
     with conn.cursor() as cur:
         set_user_context(cur, user_id, False)
+        if brandless_swap:
+            brand_id = _get_or_create_default_brand(cur, user_id)
         if not _check_brand(cur, brand_id, user_id):
             raise ValueError("brand not found or not owned by this user")
-        cur.execute("SELECT id FROM renders WHERE id=%s AND user_id=%s AND brand_id=%s", (render_id, user_id, brand_id))
+        if brandless_swap:
+            cur.execute("SELECT id FROM renders WHERE id=%s AND user_id=%s", (render_id, user_id))
+        else:
+            cur.execute("SELECT id FROM renders WHERE id=%s AND user_id=%s AND brand_id=%s", (render_id, user_id, brand_id))
         if not cur.fetchone():
             raise ValueError("render not found for this user/brand")
         try:
-            cur.execute("""INSERT INTO external_posts (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-                        (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by))
+            cur.execute("""INSERT INTO external_posts (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by, acqr_tag, ads_only, flip)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                        (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by, acqr_tag, ads_only, flip))
             out = cur.fetchone()
         except Exception as e:
             conn.rollback()
             raise ValueError(f"external_post failed (likely duplicate cta_keyword for this brand): {e}")
     conn.commit()
-    return {"external_post_id": str(out[0])}
+    return {"external_post_id": str(out[0]), "brand_id": str(brand_id), "acqr_tag": acqr_tag,
+            "ads_only": ads_only, "flip": flip}
 
 
 def record_metric_snapshot(conn, user_id, external_post_id, **fields):

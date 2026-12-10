@@ -21,6 +21,37 @@ class Config:
     storage_bucket: str = os.environ.get("KLIPR_STORAGE_BUCKET", "klipr")
     openrouter_api_key: str = os.environ.get("OPENROUTER_API_KEY", "")
     openrouter_base: str = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+    # Swap worker: OpenRouter fetches the source clip from a public HTTPS URL,
+    # so the worker stages each chunk under a signed URL on this API's own
+    # public origin (Caddy reverse-proxies the whole domain to the API).
+    # KLIPR_PUBLIC_BASE_URL e.g. https://klipr.dreamwebworkz.com — no trailing slash.
+    # KLIPR_SWAP_SIGNING_SECRET signs those URLs (HMAC, 1h expiry); without it
+    # swap jobs fail loudly instead of serving unsigned source clips.
+    # KLIPR_SWAP_STAGING_DIR is shared by the API + worker processes on the VPS.
+    public_base_url: str = os.environ.get("KLIPR_PUBLIC_BASE_URL", "").rstrip("/")
+    swap_signing_secret: str = os.environ.get("KLIPR_SWAP_SIGNING_SECRET", "")
+    swap_staging_dir: str = os.environ.get("KLIPR_SWAP_STAGING_DIR", "swap-staging")
+    # Voice dub for swaps (app/dub.py): self-hosted Voicebox TTS
+    # (https://voicebox.dreamwebworkz.com, POST /speak, free) + local
+    # faster-whisper transcription ($0). VOICEBOX_SECRET is the Bearer
+    # token for the Voicebox service; without it a dub fails gracefully
+    # and the swap still completes. KLIPR_DUB_MODEL_DIR is the optional
+    # faster-whisper model cache dir (defaults to ~/.cache).
+    voicebox_url: str = os.environ.get("VOICEBOX_URL", "https://voicebox.dreamwebworkz.com")
+    voicebox_secret: str = os.environ.get("VOICEBOX_SECRET", "")
+    dub_model_dir: str = os.environ.get("KLIPR_DUB_MODEL_DIR", "") or None
+    # TikTok Upload/draft (Shop Flow v1, app/tiktok_draft.py): Login Kit
+    # + Content Posting API (video.upload scope, draft/inbox only — no
+    # Direct Post). The developer app is created by Matt in the TikTok
+    # developer portal; its client key/secret live in VPS env only and
+    # are never returned to the browser. Without them the server
+    # reports configured=false and the app shows the setup checklist.
+    # TIKTOK_REDIRECT_URI must exactly match the URI registered in the
+    # developer portal; default is the public API origin + the
+    # callback path (see tiktok_draft._client_from_config).
+    tiktok_client_key: str = os.environ.get("TIKTOK_CLIENT_KEY", "")
+    tiktok_client_secret: str = os.environ.get("TIKTOK_CLIENT_SECRET", "")
+    tiktok_redirect_uri: str = os.environ.get("TIKTOK_REDIRECT_URI", "")
     billing_enabled: bool = _bool(os.environ.get("KLIPR_BILLING_ENABLED"), False)
     crm_log_path: str = os.environ.get("KLIPR_CRM_LOG", "crm/events.jsonl")
     auth_token_file: str = os.environ.get("KLIPR_AUTH_TOKEN_FILE", ".klipr_admin_token")

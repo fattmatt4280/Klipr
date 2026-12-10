@@ -44,6 +44,20 @@ def claim_next(conn):
         row = cur.fetchone()
     conn.commit(); return row
 
+def set_result(conn, job_id, result):
+    """Merge a result dict into a job's payload (e.g. media_fetch asset_id).
+
+    jobs has no separate result column, so the payload carries the
+    outcome; GET /jobs returns the payload so a client polling the job
+    can read asset_id once the job is done.
+    """
+    with conn.cursor() as cur:
+        _set_admin(cur)
+        cur.execute("UPDATE jobs SET payload = payload || %s::jsonb, updated_at=now() WHERE id=%s",
+                    (json.dumps(result), job_id))
+    conn.commit()
+
+
 def finish(conn, job_id, ok, error=None):
     with conn.cursor() as cur:
         _set_admin(cur)
