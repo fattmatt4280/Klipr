@@ -151,6 +151,20 @@ class SchemaTests(unittest.TestCase):
         })
         self.assertEqual(len(out["assets"]), 2)
         self.assertIsNone(out["assets"][0]["url"])
+        self.assertEqual(out["assets"][1]["url"], "https://cdn.example.com/p.jpg")
+        # Dajavue sends asset_url. url wins when both are present.
+        via_asset_url = pe.validate_analyze_request({
+            "assets": [{"asset_id": "local-2", "asset_url": "https://cdn.example.com/from-asset.mp4"}]
+        })
+        self.assertEqual(via_asset_url["assets"][0]["url"], "https://cdn.example.com/from-asset.mp4")
+        both = pe.validate_analyze_request({
+            "assets": [{
+                "asset_id": "local-3",
+                "url": "https://cdn.example.com/preferred.mp4",
+                "asset_url": "https://cdn.example.com/fallback.mp4",
+            }]
+        })
+        self.assertEqual(both["assets"][0]["url"], "https://cdn.example.com/preferred.mp4")
         with self.assertRaises(ValueError):
             pe.validate_analyze_request({"assets": []})
         with self.assertRaises(ValueError):
@@ -657,6 +671,46 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(asset["width"], 160)
         self.assertTrue(asset["has_audio"])
         self.assertEqual(len(asset["keyframes"]), 3)
+
+    def test_analyze_endpoint_accepts_asset_url(self):
+        """The app sends asset_url. url wins when both fields are set."""
+        downloaded = []
+
+        def download(url, dest, **kwargs):
+            downloaded.append(url)
+            path = os.path.join(dest, "clip.bin")
+            with open(path, "wb") as f:
+                f.write(b"x")
+            return path
+
+        record = {
+            "asset_id": "drop-1", "media_type": "video", "duration_sec": 1.0,
+            "width": 160, "height": 90, "fps": 30.0, "has_audio": True,
+            "keyframes": ["data:image/jpeg;base64,aa=="],
+        }
+        with mock.patch("app.server._conn", return_value=_Conn()), \
+             mock.patch("app.prompt_edit.download_to", side_effect=download), \
+             mock.patch("app.prompt_edit.analyze_file", return_value=record):
+            code, body = _invoke("/prompt-edit/analyze", {
+                "assets": [{
+                    "asset_id": "drop-1",
+                    "asset_url": "https://cdn.example.com/from-asset-url.mp4",
+                    "media_type": "video",
+                }]
+            }, self.token)
+            code_both, body_both = _invoke("/prompt-edit/analyze", {
+                "assets": [{
+                    "asset_id": "drop-2",
+                    "url": "https://cdn.example.com/preferred.mp4",
+                    "asset_url": "https://cdn.example.com/fallback.mp4",
+                }]
+            }, self.token)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["assets"][0]["asset_id"], "drop-1")
+        self.assertEqual(body["assets"][0]["media_type"], "video")
+        self.assertEqual(downloaded[0], "https://cdn.example.com/from-asset-url.mp4")
+        self.assertEqual(code_both, 200, body_both)
+        self.assertEqual(downloaded[1], "https://cdn.example.com/preferred.mp4")
 
     def test_analyze_endpoint_rejects_a_bad_body(self):
         with mock.patch("app.server._conn", return_value=_Conn()):

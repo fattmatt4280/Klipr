@@ -3,9 +3,9 @@
 The Director LLM lives in the app. This module is the server side:
 
 - POST /prompt-edit/analyze inspects each dropped photo or video
-  (library asset or a direct https URL) and returns duration, size,
-  fps, audio presence, and a few small JPEG keyframes a vision model
-  can look at.
+  (library asset, or a direct https URL in `url` or `asset_url`) and
+  returns duration, size, fps, audio presence, and a few small JPEG
+  keyframes a vision model can look at. `url` wins when both are sent.
 - POST /prompt-edit/render accepts the structured edit plan and
   enqueues a `prompt_edit` job. The worker (never the request handler)
   renders 1080x1920 H.264 + AAC with FFmpeg and stores a finished_video
@@ -739,6 +739,21 @@ def validate_render_request(body):
     }
 
 
+def _analyze_media_url(asset):
+    """Remote URL for one analyze item. `url` wins; `asset_url` is the fallback.
+
+    The Dajavue app sends `asset_url`. Empty strings count as absent.
+    Returns the raw string, or None when neither field is set.
+    """
+    for key in ("url", "asset_url"):
+        value = asset.get(key) if isinstance(asset, dict) else None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if value not in (None, ""):
+            return value
+    return None
+
+
 def validate_analyze_request(body):
     """Validate POST /prompt-edit/analyze. Returns {"assets": [...]}."""
     if not isinstance(body, dict):
@@ -755,9 +770,9 @@ def validate_analyze_request(body):
         asset_id = asset.get("asset_id")
         if not isinstance(asset_id, str) or not asset_id.strip() or len(asset_id) > 200:
             raise ValueError(f"assets[{i}].asset_id is required")
-        url = asset.get("url")
-        if url is not None and url != "":
-            url = validate_remote_url(url, resolve=False)
+        raw_url = _analyze_media_url(asset)
+        if raw_url is not None:
+            url = validate_remote_url(raw_url, resolve=False)
         else:
             url = None
         if not _uuid_str(asset_id) and not url:
@@ -1073,7 +1088,10 @@ def analyze_assets(conn, storage, user_id, body, download=None,
         for asset in cleaned["assets"]:
             aid = asset["asset_id"]
             try:
-                path = _resolve_local(aid, asset.get("url"), rows, storage, tmp, download)
+                # Cleaned items store the chosen remote address on `url`
+                # (`url` wins over `asset_url` at validation). Re-read it
+                # the same way so a raw asset_url still resolves.
+                path = _resolve_local(aid, _analyze_media_url(asset), rows, storage, tmp, download)
                 results.append(analyze_file(
                     path, aid, hinted=asset.get("media_type"),
                     ffmpeg=ffmpeg, ffprobe=ffprobe))

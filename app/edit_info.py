@@ -198,7 +198,7 @@ EDIT_OPTIONS = {
             "endpoint": "POST /prompt-edit/render",
             "description": "Turn dropped photos and videos plus a structured edit plan into a 1080x1920 reel. POST /prompt-edit/analyze returns duration, size, fps, audio, and JPEG keyframes (runs in the request). POST /prompt-edit/render enqueues a prompt_edit job; the worker renders full-bleed or glass-card scenes, a color grade, overlays, transitions, optional music and an outro. Poll GET /jobs/<id>, download GET /renders/<id>/file.",
             "parameters": [
-                {"name": "assets", "type": "array", "required": True, "description": "POST /prompt-edit/analyze: [{asset_id, url?, filename?, media_type?}]. A uuid asset_id is read from library storage; otherwise url is downloaded."},
+                {"name": "assets", "type": "array", "required": True, "description": "POST /prompt-edit/analyze: [{asset_id, url?, asset_url?, filename?, media_type?}]. A uuid asset_id is read from library storage; otherwise the remote file is downloaded. Send the address as url or asset_url (url wins when both are set)."},
                 {"name": "plan", "type": "object", "required": True, "description": "POST /prompt-edit/render: {title, aspect_ratio, width, height, fps, bpm, grade, music, scenes, outro}. See app/prompt_edit.py."},
             ],
             "limits": {"scenes_max": 12, "scene_sec": [0.4, 20.0], "total_sec": 90.0, "output": "1080x1920, 30fps, yuv420p, h264 + aac 48kHz"},
