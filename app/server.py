@@ -380,7 +380,7 @@ class H(BaseHTTPRequestHandler):
                         return self._send(200, {"renders": [{"id": str(r[0]), "project_id": str(r[1]), "brand_id": str(r[2]), "asset_id": str(r[3]), "origin_composition": r[4], "file_path": r[5]} for r in cur.fetchall()]})
                     if path == "/external_posts":
                         cur.execute("SELECT id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_at, posted_by, acqr_tag FROM external_posts WHERE user_id=%s ORDER BY posted_at DESC LIMIT 50", (user_id,))
-                        return self._send(200, {"external_posts": [{"id": str(r[0]), "brand_id": str(r[1]), "render_id": str(r[2]), "platform": r[3], "platform_post_id": r[4], "cta_keyword": r[5], "posted_at": str(r[6]), "posted_by": r[7], "acqr_tag": r[8]} for r in cur.fetchall()]})
+                        return self._send(200, {"external_posts": [{"id": str(r[0]), "brand_id": str(r[1]), "render_id": str(r[2]) if r[2] else None, "platform": r[3], "platform_post_id": r[4], "cta_keyword": r[5], "posted_at": str(r[6]), "posted_by": r[7], "acqr_tag": r[8]} for r in cur.fetchall()]})
                     if path == "/weekly_report":
                         brand_id = (qs.get("brand_id") or [None])[0]
                         if not brand_id: return self._send(400, {"error": "brand_id query param required"})
@@ -875,12 +875,14 @@ class H(BaseHTTPRequestHandler):
                     # this handler. Poll GET /jobs for the terminal
                     # state (publish_id + external_post_id merged into
                     # the job payload on success). Free — the swap
-                    # itself was the charged action. Errors use the
-                    # shapes the frontend maps: 400 "not configured" /
-                    # "not connected" / "render not found", 409 limit,
-                    # never 404 (the frontend reads 404 as "not
-                    # deployed", which is only true when this code is
-                    # not on the server at all).
+                    # itself was the charged action. Sources: swap_ugc
+                    # (render_id), asset (asset_id), video_url (the
+                    # worker downloads it). Errors use the shapes the
+                    # frontend maps: 400 "not configured" / "not
+                    # connected" / "render not found" / "asset not
+                    # found", 409 limit, never 404 (the frontend reads
+                    # 404 as "not deployed", which is only true when
+                    # this code is not on the server at all).
                     from app import tiktok_draft as td
                     try:
                         cleaned = td.validate_draft_request(body)
@@ -889,12 +891,26 @@ class H(BaseHTTPRequestHandler):
                     client = td._client_from_config(CONFIG)
                     if not client.configured:
                         return self._send(400, {"error": "TikTok is not configured on this server — the developer app still needs creating."})
+                    if cleaned["source"] == "video_url":
+                        # Resolve before enqueue so a private or
+                        # unresolvable host is a 400, not a queued job.
+                        # The worker resolves again at download time.
+                        try:
+                            td.validate_draft_video_url(cleaned["video_url"], resolve=True)
+                        except ValueError as e:
+                            return self._send(400, {"error": str(e)})
                     with conn.cursor() as cur:
                         s6.set_user_context(cur, user_id, False)
-                        cur.execute("SELECT id FROM renders WHERE id=%s AND user_id=%s",
-                                    (cleaned["render_id"], user_id))
-                        if not cur.fetchone():
-                            return self._send(400, {"error": "render not found for this user"})
+                        if cleaned["source"] == "swap_ugc":
+                            cur.execute("SELECT id FROM renders WHERE id=%s AND user_id=%s",
+                                        (cleaned["render_id"], user_id))
+                            if not cur.fetchone():
+                                return self._send(400, {"error": "render not found for this user"})
+                        elif cleaned["source"] == "asset":
+                            row = s6._check_asset_owner(cur, cleaned["asset_id"], user_id)
+                            err = td.asset_row_error(row)
+                            if err:
+                                return self._send(400, {"error": err})
                     conn.rollback()
                     conn_row = td.load_connection(conn, user_id)
                     if not conn_row or not conn_row.get("refresh_token"):

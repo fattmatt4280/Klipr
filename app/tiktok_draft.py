@@ -1,11 +1,22 @@
 """TikTok Upload/draft (Shop Flow v1) — VPS side.
 
-Upload mode (video.upload scope) sends a kept swap video to the
-creator's TikTok inbox as a draft. No audit needed — the creator
-finishes the post in the TikTok app (attaches the Shop link, confirms
-the AI label, checks Ads Only OFF, taps Publish). A draft is NOT a
-published post: nothing here reports it as one, and the external_posts
-row the worker logs carries TikTok's publish_id, not a post link.
+Upload mode (video.upload scope) sends a video to the creator's TikTok
+inbox as a draft. No audit needed — the creator finishes the post in
+the TikTok app (attaches the Shop link, confirms the AI label, checks
+Ads Only OFF, taps Publish). A draft is NOT a published post: nothing
+here reports it as one, and the external_posts row the worker logs
+carries TikTok's publish_id, not a post link.
+
+Sources (POST /tiktok/draft `source`):
+  swap_ugc   a kept swap render (render_id + cta_keyword required).
+             This is the original contract and is unchanged.
+  asset      a Klipr video asset the caller owns (asset_id). Active
+             video_clip, finished_video, or reference_video only.
+  video_url  an http(s) URL of a video file (for example a signed
+             Supabase Storage URL). The worker downloads it to a temp
+             file, optionally hflips that copy, uploads, then deletes
+             the temp file. cta_keyword is optional for asset and
+             video_url.
 
 Endpoints this module backs (routes in app/server.py, user token only):
   POST /tiktok/draft            enqueue a tiktok_draft job, 201 {job_id}
@@ -67,9 +78,12 @@ network and no spend; ffmpeg goes through an injectable `run` callable.
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
+import re
 import secrets
+import socket
 import subprocess
 import tempfile
 import time
@@ -83,6 +97,15 @@ TIKTOK_DRAFT_DAILY_LIMIT = 5
 CHUNK_SIZE = 10 * 1024 * 1024  # 10MB per PUT, per TikTok's chunked upload
 AI_LABEL_COMMENT = "AI-generated"  # same label as swap.py's stitch step
 
+# Non-swap drafts (asset / video_url). Same 100MB cap as swap source files.
+DRAFT_SOURCES = ("swap_ugc", "asset", "video_url")
+VIDEO_ASSET_KINDS = ("video_clip", "finished_video", "reference_video")
+MAX_DRAFT_VIDEO_BYTES = 100 * 1024 * 1024
+MAX_VIDEO_URL_LEN = 4096
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_INPUT_KEYS = ("render_id", "asset_id", "video_url")
+
 # Error kinds — the frontend maps these (see tiktok-draft.ts).
 KIND_NOT_CONFIGURED = "not-configured"
 KIND_NOT_CONNECTED = "not-connected"
@@ -90,6 +113,7 @@ KIND_LIMIT_REACHED = "limit-reached"
 KIND_TOKEN_EXPIRED = "token-expired"
 KIND_UPLOAD_FAILED = "upload-failed"
 KIND_TIKTOK_ERROR = "tiktok-error"
+KIND_INVALID_SOURCE = "invalid-source"
 
 
 class TikTokDraftError(Exception):
@@ -101,39 +125,178 @@ class TikTokDraftError(Exception):
         self.message = message
 
 
-def validate_draft_request(body):
-    """Validate a POST /tiktok/draft body. Returns a cleaned dict.
-
-    Only source="swap_ugc" is supported in v1 (the kept swap render is
-    the only render the app ever drafts). flip defaults to False and
-    must be a real boolean when given — a truthy string must never
-    flip a video by accident.
-    """
-    if not isinstance(body, dict):
-        raise ValueError("request body must be an object")
-    render_id = body.get("render_id")
-    if not isinstance(render_id, str) or not render_id.strip() or len(render_id) > 200:
-        raise ValueError("render_id is required (max 200 characters)")
-    cta_keyword = body.get("cta_keyword")
-    if not isinstance(cta_keyword, str) or not cta_keyword.strip() or len(cta_keyword) > 64:
-        raise ValueError("cta_keyword is required (max 64 characters)")
+def _clean_acqr_tag(body):
     acqr_tag = body.get("acqr_tag")
-    if acqr_tag is not None:
-        if not isinstance(acqr_tag, str):
-            raise ValueError("acqr_tag must be a string when given")
-        acqr_tag = acqr_tag.strip()
-        if not acqr_tag:
-            acqr_tag = None
-        elif len(acqr_tag) > 200:
-            raise ValueError("acqr_tag must be <= 200 characters")
-    source = body.get("source")
-    if source != "swap_ugc":
-        raise ValueError("source must be 'swap_ugc'")
+    if acqr_tag is None:
+        return None
+    if not isinstance(acqr_tag, str):
+        raise ValueError("acqr_tag must be a string when given")
+    acqr_tag = acqr_tag.strip()
+    if not acqr_tag:
+        return None
+    if len(acqr_tag) > 200:
+        raise ValueError("acqr_tag must be <= 200 characters")
+    return acqr_tag
+
+
+def _clean_flip(body):
+    """flip defaults to False and must be a real boolean when given —
+    a truthy string must never flip a video by accident."""
     flip = body.get("flip", False)
     if not isinstance(flip, bool):
         raise ValueError("flip must be a boolean when given")
-    return {"render_id": render_id.strip(), "cta_keyword": cta_keyword.strip(),
-            "acqr_tag": acqr_tag, "source": "swap_ugc", "flip": flip}
+    return flip
+
+
+def _clean_cta(body, required):
+    """swap_ugc requires a CTA. asset and video_url may omit it
+    (stored as NULL). A non-empty value is stripped and capped at 64
+    characters on every source."""
+    cta = body.get("cta_keyword")
+    if cta is None:
+        if required:
+            raise ValueError("cta_keyword is required (max 64 characters)")
+        return None
+    if not isinstance(cta, str):
+        if required:
+            raise ValueError("cta_keyword is required (max 64 characters)")
+        raise ValueError("cta_keyword must be a string of at most 64 characters")
+    if len(cta) > 64:
+        if required:
+            raise ValueError("cta_keyword is required (max 64 characters)")
+        raise ValueError("cta_keyword must be at most 64 characters")
+    if not cta.strip():
+        if required:
+            raise ValueError("cta_keyword is required (max 64 characters)")
+        return None
+    return cta.strip()
+
+
+def _reject_extra_inputs(body, allowed):
+    """Each source takes exactly one video input. Empty / null extras
+    are ignored so an older client that sends unused nulls still works."""
+    for key in _INPUT_KEYS:
+        if key == allowed:
+            continue
+        value = body.get(key)
+        if value is None or value == "":
+            continue
+        raise ValueError(f"{body.get('source')} does not accept {key}")
+
+
+def _host_blocked(host):
+    """True for loopback, private, link-local, and metadata hosts."""
+    host = (host or "").strip().lower().rstrip(".")
+    if not host:
+        return True
+    if host in ("localhost", "metadata.google.internal") or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return (ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+
+
+def validate_draft_video_url(url, resolve=False):
+    """Accept an http(s) video-file URL with a public host.
+
+    resolve=True also refuses a hostname that DNS-resolves to a
+    private, loopback, or link-local address. Request validation
+    passes resolve=False (no network); the worker download passes
+    resolve=True. Raises ValueError.
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("video_url is required")
+    url = url.strip()
+    if len(url) > MAX_VIDEO_URL_LEN:
+        raise ValueError("video_url is too long")
+    if any(ch in url for ch in ("\n", "\r", "\x00")):
+        raise ValueError("video_url must be a single line")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("video_url must be an http(s) URL")
+    if parsed.username or parsed.password:
+        raise ValueError("video_url must not include credentials")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("video_url must include a host")
+    if _host_blocked(host):
+        raise ValueError("video_url host is not allowed")
+    if resolve:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except socket.gaierror:
+            raise ValueError("video_url host could not be resolved")
+        for info in infos:
+            ip = info[4][0]
+            if _host_blocked(ip):
+                raise ValueError("video_url host is not allowed")
+    return url
+
+
+def asset_row_error(row):
+    """None when an assets row may be drafted, else a 400 message.
+
+    row is the tuple from step6._check_asset_owner, or None.
+    """
+    if not row:
+        return "asset not found for this user"
+    if row[2] not in VIDEO_ASSET_KINDS:
+        return f"TikTok draft needs a video asset, got kind={row[2]}"
+    if row[7] != "active":
+        return f"asset is not active (status={row[7]})"
+    return None
+
+
+def validate_draft_request(body):
+    """Validate a POST /tiktok/draft body. Returns a cleaned dict.
+
+    source="swap_ugc" keeps the original contract: render_id and
+    cta_keyword are required, and the returned keys are render_id,
+    cta_keyword, acqr_tag, source, flip.
+
+    source="asset" requires asset_id (a uuid). source="video_url"
+    requires a downloadable http(s) video URL. cta_keyword is optional
+    on those two sources (omitted -> None). flip defaults to False.
+    """
+    if not isinstance(body, dict):
+        raise ValueError("request body must be an object")
+    source = body.get("source")
+    if source not in DRAFT_SOURCES:
+        raise ValueError("source must be 'swap_ugc', 'asset', or 'video_url'")
+    acqr_tag = _clean_acqr_tag(body)
+    flip = _clean_flip(body)
+    if source == "swap_ugc":
+        _reject_extra_inputs(body, "render_id")
+        render_id = body.get("render_id")
+        if not isinstance(render_id, str) or not render_id.strip() or len(render_id) > 200:
+            raise ValueError("render_id is required (max 200 characters)")
+        cta_keyword = _clean_cta(body, required=True)
+        return {"render_id": render_id.strip(), "cta_keyword": cta_keyword,
+                "acqr_tag": acqr_tag, "source": "swap_ugc", "flip": flip}
+    cta_keyword = _clean_cta(body, required=False)
+    if source == "asset":
+        _reject_extra_inputs(body, "asset_id")
+        asset_id = body.get("asset_id")
+        if not isinstance(asset_id, str) or not asset_id.strip() or len(asset_id) > 200:
+            raise ValueError("asset_id is required (max 200 characters)")
+        asset_id = asset_id.strip()
+        if not _UUID_RE.match(asset_id):
+            raise ValueError("asset_id must be a uuid")
+        return {"asset_id": asset_id, "cta_keyword": cta_keyword,
+                "acqr_tag": acqr_tag, "source": "asset", "flip": flip}
+    _reject_extra_inputs(body, "video_url")
+    video_url = body.get("video_url")
+    if not isinstance(video_url, str) or not video_url.strip():
+        raise ValueError("video_url is required")
+    video_url = validate_draft_video_url(video_url, resolve=False)
+    return {"video_url": video_url, "cta_keyword": cta_keyword,
+            "acqr_tag": acqr_tag, "source": "video_url", "flip": flip}
 
 
 # --- ffmpeg flip -------------------------------------------------------
@@ -186,6 +349,133 @@ def prepare_upload_file(src, flip, tmpdir, ffmpeg="ffmpeg", run=None):
     out_path = os.path.join(tmpdir, "flipped.mp4")
     flip_video(src, out_path, ffmpeg=ffmpeg, run=run)
     return out_path, True
+
+
+def _unlink(path):
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _ctype_mode(ctype):
+    """'video' when Content-Type is a video type, 'sniff' when it is
+    missing or a generic binary type, None when it is something else."""
+    c = (ctype or "").split(";")[0].strip().lower()
+    if not c or c in ("application/octet-stream", "binary/octet-stream", "application/binary"):
+        return "sniff"
+    if c.startswith("video/"):
+        return "video"
+    return None
+
+
+def _looks_like_video(path):
+    """True for an ISO BMFF file (mp4/mov, 'ftyp' at offset 4) or EBML
+    (webm/mkv). Used only when the server did not send a video type."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+    except OSError:
+        return False
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return True
+    return head.startswith(b"\x1a\x45\xdf\xa3")
+
+
+def assert_local_video(path, max_bytes=MAX_DRAFT_VIDEO_BYTES,
+                       missing_message="video file not found on backend storage"):
+    """Reject an empty or oversized local file before it is uploaded.
+    Missing files are upload-failed (storage can blip); an empty or
+    oversized file is invalid-source (a retry will not change it)."""
+    if not path or not os.path.exists(path):
+        raise TikTokDraftError(KIND_UPLOAD_FAILED, missing_message)
+    size = os.path.getsize(path)
+    if size <= 0:
+        raise TikTokDraftError(KIND_INVALID_SOURCE, "video file is empty")
+    if size > max_bytes:
+        raise TikTokDraftError(
+            KIND_INVALID_SOURCE,
+            f"video exceeds the {max_bytes // (1024 * 1024)}MB limit")
+
+
+class _DraftRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-check every redirect target. A public URL must not bounce
+    the worker at a loopback or link-local address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_draft_video_url(newurl, resolve=True)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_draft_video(url, tmpdir, max_bytes=MAX_DRAFT_VIDEO_BYTES, timeout=60,
+                         opener=None, resolve=True):
+    """Download a video file URL into tmpdir/draft-source.mp4.
+
+    Caps the body at max_bytes, refuses non-video Content-Types, and
+    sniffs generic binary responses for an mp4/mov/webm header. The
+    partial file is removed on every failure. Raises TikTokDraftError.
+    `opener` is injectable so tests never touch the network; production
+    uses a redirect handler that re-validates each hop.
+    """
+    try:
+        validate_draft_video_url(url, resolve=resolve)
+    except ValueError as e:
+        raise TikTokDraftError(KIND_INVALID_SOURCE, str(e))
+    if opener is None:
+        opener = urllib.request.build_opener(_DraftRedirectHandler)
+    req = urllib.request.Request(url, headers={"User-Agent": "klipr-tiktok-draft"})
+    dest = os.path.join(tmpdir, "draft-source.mp4")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            headers = getattr(resp, "headers", None)
+            ctype = headers.get("Content-Type") if headers is not None else ""
+            mode = _ctype_mode(ctype)
+            if mode is None:
+                shown = (ctype or "").split(";")[0].strip() or "unknown"
+                raise TikTokDraftError(
+                    KIND_INVALID_SOURCE, f"video_url is not a video (Content-Type: {shown})")
+            length = None
+            if headers is not None:
+                raw_len = headers.get("Content-Length")
+                if raw_len:
+                    try:
+                        length = int(raw_len)
+                    except (TypeError, ValueError):
+                        length = None
+            if length is not None and length > max_bytes:
+                raise TikTokDraftError(
+                    KIND_INVALID_SOURCE,
+                    f"video exceeds the {max_bytes // (1024 * 1024)}MB limit")
+            total = 0
+            with open(dest, "wb") as f:
+                while True:
+                    block = resp.read(1024 * 1024)
+                    if not block:
+                        break
+                    total += len(block)
+                    if total > max_bytes:
+                        raise TikTokDraftError(
+                            KIND_INVALID_SOURCE,
+                            f"video exceeds the {max_bytes // (1024 * 1024)}MB limit")
+                    f.write(block)
+        if total <= 0:
+            raise TikTokDraftError(KIND_INVALID_SOURCE, "video_url download is empty")
+        if mode == "sniff" and not _looks_like_video(dest):
+            raise TikTokDraftError(KIND_INVALID_SOURCE, "video_url is not a video file")
+        return dest
+    except TikTokDraftError:
+        _unlink(dest)
+        raise
+    except ValueError as e:
+        _unlink(dest)
+        raise TikTokDraftError(KIND_INVALID_SOURCE, str(e))
+    except urllib.error.HTTPError as e:
+        _unlink(dest)
+        raise TikTokDraftError(KIND_UPLOAD_FAILED, f"video_url download failed: HTTP {e.code}")
+    except urllib.error.URLError as e:
+        _unlink(dest)
+        raise TikTokDraftError(KIND_UPLOAD_FAILED, f"video_url download failed: {e.reason}")
 
 
 # --- TikTok HTTP --------------------------------------------------------
@@ -548,42 +838,134 @@ def _valid_access_token(conn, user_id, client):
 
 # --- Worker: execute one tiktok_draft job ------------------------------
 
-def execute_tiktok_draft(conn, storage, user_id, payload, job_id=None, config=None,
-                         client=None, ffmpeg="ffmpeg", run=None):
-    """Run a tiktok_draft job (worker-side only, never in a request
-    handler). Resolves the caller's render, enforces the 5-pending
-    daily limit, refreshes the TikTok token, optionally hflips a temp
-    copy, uploads it as an inbox draft, and logs the external_posts
-    row (posted_by='api', platform_post_id=publish_id, ads_only=false,
-    flip stored). Returns {"publish_id", "external_post_id",
-    "render_id", "flip", "status": "sent"}.
+def _log_non_swap_draft(conn, user_id, cleaned, publish_id, flip, asset_id=None,
+                        asset_brand_id=None):
+    """Log an asset or video_url inbox draft.
 
-    The stored render is never modified: flip=true uploads a temp
-    copy that is deleted with the temp dir when this returns.
+    render_id is NULL (there is no render). cta_keyword is NULL when
+    the caller omitted it. An asset draft is filed under that asset's
+    brand when the caller owns it; otherwise, and for every video_url
+    draft, it is filed under the per-user Default brand — the same
+    filing record_external_post uses for a brandless swap_ugc post.
+    The INSERT lists asset_id, which the swap_ugc INSERT does not, so
+    the original post-log SQL is unchanged.
+    """
+    from app import step6 as s6
+    with conn.cursor() as cur:
+        s6.set_user_context(cur, user_id, False)
+        brand_id = None
+        if asset_brand_id and s6._check_brand(cur, asset_brand_id, user_id):
+            brand_id = str(asset_brand_id)
+        if not brand_id:
+            brand_id = s6._get_or_create_default_brand(cur, user_id)
+        try:
+            cur.execute(
+                """INSERT INTO external_posts (user_id, brand_id, render_id, platform, platform_post_id, cta_keyword, posted_by, acqr_tag, ads_only, flip, asset_id)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                (user_id, brand_id, None, "tiktok", publish_id, cleaned.get("cta_keyword"),
+                 "api", cleaned.get("acqr_tag"), False, flip, asset_id))
+            out = cur.fetchone()
+        except Exception as e:
+            conn.rollback()
+            raise ValueError(f"external_post failed (likely duplicate cta_keyword for this brand): {e}")
+    conn.commit()
+    return str(out[0])
+
+
+def _reuse_logged_draft(conn, user_id, cleaned, render_id, asset_id):
+    """The external_posts row a retry should reuse after a duplicate
+    CTA, or None. A missing CTA cannot collide (Postgres unique allows
+    multiple NULLs), so there is nothing to reuse."""
+    cta = cleaned.get("cta_keyword")
+    if not cta:
+        return None
+    with conn.cursor() as cur:
+        _set_user_context(cur, user_id)
+        if cleaned["source"] == "swap_ugc":
+            cur.execute("SELECT id FROM external_posts WHERE user_id=%s AND render_id=%s "
+                        "AND cta_keyword=%s AND posted_by='api' ORDER BY posted_at DESC LIMIT 1",
+                        (user_id, render_id, cta))
+        elif asset_id:
+            cur.execute("SELECT id FROM external_posts WHERE user_id=%s AND asset_id=%s "
+                        "AND cta_keyword=%s AND posted_by='api' ORDER BY posted_at DESC LIMIT 1",
+                        (user_id, asset_id, cta))
+        else:
+            cur.execute("SELECT id FROM external_posts WHERE user_id=%s AND render_id IS NULL "
+                        "AND asset_id IS NULL AND cta_keyword=%s AND posted_by='api' "
+                        "ORDER BY posted_at DESC LIMIT 1",
+                        (user_id, cta))
+        existing = cur.fetchone()
+    return str(existing[0]) if existing else None
+
+
+def execute_tiktok_draft(conn, storage, user_id, payload, job_id=None, config=None,
+                         client=None, ffmpeg="ffmpeg", run=None, download=None):
+    """Run a tiktok_draft job (worker-side only, never in a request
+    handler). Resolves the caller's video (swap render, owned asset, or
+    a downloaded video_url), enforces the 5-pending daily limit,
+    refreshes the TikTok token, optionally hflips a temp copy, uploads
+    it as an inbox draft, and logs the external_posts row
+    (posted_by='api', platform_post_id=publish_id, ads_only=false, flip
+    stored). Returns {"publish_id", "external_post_id", "render_id",
+    "asset_id", "source", "flip", "status": "sent"}. render_id is null
+    for asset and video_url; asset_id is null except for source=asset.
+
+    The stored render or asset is never modified: flip=true uploads a
+    temp copy, and a downloaded video_url lives only inside the temp
+    dir. Both are deleted when this returns, including on failure.
+    `download` is injectable (url, tmpdir) -> path so tests never fetch.
     """
     from app import step6 as s6
     config = config or _default_config()
     client = client or _client_from_config(config)
-    cleaned = validate_draft_request(payload)
-    render_id = cleaned["render_id"]
+    download = download or download_draft_video
+    try:
+        cleaned = validate_draft_request(payload)
+    except ValueError as e:
+        # A bad body never succeeds on retry. The route already 400s
+        # these; this covers a payload that reached the worker anyway.
+        raise TikTokDraftError(KIND_INVALID_SOURCE, str(e))
+    source = cleaned["source"]
     flip = cleaned["flip"]
-    # Render ownership: user-only, same rule as record_external_post's
-    # brandless swap path — the render must belong to the caller.
+    render_id = cleaned.get("render_id")
+    asset_id = cleaned.get("asset_id")
+    asset_brand_id = None
+    storage_path = None
+    # Ownership first, before any TikTok call and before a download.
+    # swap_ugc: the render must belong to the caller. asset: an active
+    # video asset the caller owns. video_url has no row to check.
     with conn.cursor() as cur:
         _set_user_context(cur, user_id)
-        cur.execute("SELECT file_path FROM renders WHERE id=%s AND user_id=%s",
-                    (render_id, user_id))
-        row = cur.fetchone()
-    if not row or not row[0]:
-        raise TikTokDraftError(KIND_TIKTOK_ERROR, "render not found for this user")
+        if source == "swap_ugc":
+            cur.execute("SELECT file_path FROM renders WHERE id=%s AND user_id=%s",
+                        (render_id, user_id))
+            row = cur.fetchone()
+            if not row or not row[0]:
+                raise TikTokDraftError(KIND_TIKTOK_ERROR, "render not found for this user")
+            storage_path = row[0]
+        elif source == "asset":
+            row = s6._check_asset_owner(cur, asset_id, user_id)
+            err = asset_row_error(row)
+            if err:
+                raise TikTokDraftError(KIND_INVALID_SOURCE, err)
+            storage_path = row[8]
+            asset_brand_id = row[1]
+            asset_id = str(row[0])
     if drafts_used_today(conn, user_id) >= TIKTOK_DRAFT_DAILY_LIMIT:
         raise TikTokDraftError(KIND_LIMIT_REACHED, "Draft limit reached — TikTok allows at most 5 pending inbox drafts in 24 hours. Finish a pending draft in the TikTok app first, then send another.")
     client.require_configured()
     access_token = _valid_access_token(conn, user_id, client)
-    src = storage.get_path(row[0])
-    if not os.path.exists(src):
-        raise TikTokDraftError(KIND_UPLOAD_FAILED, "render file not found on backend storage")
     with tempfile.TemporaryDirectory() as tmp:
+        if source == "video_url":
+            src = download(cleaned["video_url"], tmp)
+            missing = "video_url download is missing"
+        elif source == "swap_ugc":
+            src = storage.get_path(storage_path)
+            missing = "render file not found on backend storage"
+        else:
+            src = storage.get_path(storage_path)
+            missing = "asset file not found on backend storage"
+        assert_local_video(src, missing_message=missing)
         upload_path, _flipped = prepare_upload_file(src, flip, tmp, ffmpeg=ffmpeg, run=run)
         size = os.path.getsize(upload_path)
         publish_id, upload_url = client.init_upload(access_token, size)
@@ -592,27 +974,29 @@ def execute_tiktok_draft(conn, storage, user_id, payload, job_id=None, config=No
     # publish_id (not a post link — the creator finishes it in-app).
     # A worker retry after a successful log hits the (brand, cta)
     # unique key; reuse the existing row instead of failing the job —
-    # the draft is already in the inbox either way.
+    # the draft is already in the inbox either way. The temp download
+    # and any flipped copy are already gone with the temp dir.
     try:
-        out = s6.record_external_post(
-            conn, user_id, None, render_id, "tiktok", publish_id,
-            cleaned["cta_keyword"], posted_by="api", acqr_tag=cleaned["acqr_tag"],
-            source="swap_ugc", flip=flip, ads_only=False)
-        external_post_id = out["external_post_id"]
+        if source == "swap_ugc":
+            out = s6.record_external_post(
+                conn, user_id, None, render_id, "tiktok", publish_id,
+                cleaned["cta_keyword"], posted_by="api", acqr_tag=cleaned["acqr_tag"],
+                source="swap_ugc", flip=flip, ads_only=False)
+            external_post_id = out["external_post_id"]
+        else:
+            external_post_id = _log_non_swap_draft(
+                conn, user_id, cleaned, publish_id, flip,
+                asset_id=asset_id, asset_brand_id=asset_brand_id)
     except ValueError as e:
         if "duplicate" not in str(e).lower():
             raise
-        with conn.cursor() as cur:
-            _set_user_context(cur, user_id)
-            cur.execute("SELECT id FROM external_posts WHERE user_id=%s AND render_id=%s "
-                        "AND cta_keyword=%s AND posted_by='api' ORDER BY posted_at DESC LIMIT 1",
-                        (user_id, render_id, cleaned["cta_keyword"]))
-            existing = cur.fetchone()
-        if not existing:
+        external_post_id = _reuse_logged_draft(conn, user_id, cleaned, render_id, asset_id)
+        if not external_post_id:
             raise
-        external_post_id = str(existing[0])
     return {"publish_id": publish_id, "external_post_id": external_post_id,
-            "render_id": render_id, "flip": flip, "status": "sent"}
+            "render_id": render_id if source == "swap_ugc" else None,
+            "asset_id": asset_id if source == "asset" else None,
+            "source": source, "flip": flip, "status": "sent"}
 
 
 def _default_config():
