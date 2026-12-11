@@ -30,6 +30,12 @@ Step 6 (user token ONLY, never the admin token, never client-supplied user_id):
   music in one ffmpeg pass; enqueues an edit job; user token only.
   Source never touched — output is a new finished_video asset +
   render row, same as /merge),
+  POST /prompt-edit/analyze (inspect dropped photos/videos: duration,
+  size, fps, audio, and a few JPEG keyframes for a vision model;
+  user token only; runs in the request, no job),
+  POST /prompt-edit/render (enqueue a prompt_edit job from a structured
+  reel plan; the worker renders 1080x1920 H.264 + AAC; user token only.
+  Poll GET /jobs/<id>, download GET /renders/<id>/file),
   GET /jobs/<id> (poll one job's status + result payload; user token
   sees own jobs, admin sees all),
   GET /swap-source/<job_id>/<chunk> (public, HMAC-signed + expiring —
@@ -431,7 +437,7 @@ class H(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         # Step 6 writes: user token only
-        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip", "/merge", "/edit", "/wan/generate", "/tiktok/draft", "/tiktok/oauth/authorize") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
+        if path in ("/assets", "/projects", "/external_posts", "/metric_snapshots", "/inquiries", "/media/fetch", "/effects/render", "/swap", "/clip", "/merge", "/edit", "/prompt-edit/analyze", "/prompt-edit/render", "/wan/generate", "/tiktok/draft", "/tiktok/oauth/authorize") or path.startswith("/assets/") and path.endswith("/activate") or path.startswith("/assets/") and path.endswith("/archive") or path.startswith("/projects/") and path.endswith("/render"):
             auth = self._auth_user()
             if not auth: return self._send(401, {"error": "unauthorized: user token required"})
             user_id, is_admin = auth
@@ -440,6 +446,38 @@ class H(BaseHTTPRequestHandler):
             try:
                 body = self._body() if path not in ("/assets/",) else {}
                 conn = _conn()
+                if path == "/prompt-edit/analyze":
+                    # Inspect dropped photos/videos for the Director.
+                    # ffprobe + a few JPEG keyframes run here (same idea
+                    # as GET /edit/video-info): nothing is enqueued, and
+                    # one bad file is an error on that item, not a 500.
+                    from app import prompt_edit as pe
+                    try:
+                        report = pe.analyze_assets(conn, get_storage(CONFIG), user_id, body)
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
+                    return self._send(200, report)
+                if path == "/prompt-edit/render":
+                    # Batch reel from a structured edit plan. Enqueue
+                    # only — ffmpeg runs in the worker. One fresh project
+                    # per request. Poll GET /jobs/<id>; the worker merges
+                    # render_id, file_path, and a download url into the
+                    # payload. Download via GET /renders/<id>/file.
+                    from app import prompt_edit as pe
+                    try:
+                        cleaned = pe.validate_render_request(body)
+                        owned = pe.check_scene_assets(conn, user_id, cleaned)
+                    except (ValueError, pe.PromptEditError) as e:
+                        return self._send(400, {"error": str(e)})
+                    brand_id = _resolve_swap_brand(conn, user_id, body.get("brand_id"))
+                    blueprint = pe.build_prompt_edit_blueprint(cleaned)
+                    proj = s6.create_project(conn, user_id, brand_id, blueprint, owned)
+                    project_id = proj["project_id"]
+                    payload = {"plan": cleaned, "project_id": project_id, "brand_id": str(brand_id)}
+                    jid = queue.enqueue(conn, user_id, "prompt_edit", payload,
+                                        brand_id=str(brand_id), project_id=project_id, is_admin=False)
+                    return self._send(201, {"job_id": str(jid), "status": "queued",
+                                            "project_id": project_id})
                 if path == "/media/fetch":
                     # Import from link, v1 own-content only. Enqueue only —
                     # the download runs in the worker, never in this handler.

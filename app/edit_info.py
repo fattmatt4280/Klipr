@@ -192,6 +192,19 @@ EDIT_OPTIONS = {
             "implemented_in": "app/effects.py (validate_effect_request, execute_effect_render)",
         },
         {
+            "id": "prompt_edit",
+            "name": "Prompt-to-Edit reel (analyze + render)",
+            "available": True,
+            "endpoint": "POST /prompt-edit/render",
+            "description": "Turn dropped photos and videos plus a structured edit plan into a 1080x1920 reel. POST /prompt-edit/analyze returns duration, size, fps, audio, and JPEG keyframes (runs in the request). POST /prompt-edit/render enqueues a prompt_edit job; the worker renders full-bleed or glass-card scenes, a color grade, overlays, transitions, optional music and an outro. Poll GET /jobs/<id>, download GET /renders/<id>/file.",
+            "parameters": [
+                {"name": "assets", "type": "array", "required": True, "description": "POST /prompt-edit/analyze: [{asset_id, url?, filename?, media_type?}]. A uuid asset_id is read from library storage; otherwise url is downloaded."},
+                {"name": "plan", "type": "object", "required": True, "description": "POST /prompt-edit/render: {title, aspect_ratio, width, height, fps, bpm, grade, music, scenes, outro}. See app/prompt_edit.py."},
+            ],
+            "limits": {"scenes_max": 12, "scene_sec": [0.4, 20.0], "total_sec": 90.0, "output": "1080x1920, 30fps, yuv420p, h264 + aac 48kHz"},
+            "implemented_in": "app/prompt_edit.py (validate_render_request, analyze_assets, execute_prompt_edit)",
+        },
+        {
             "id": "photo_motion_zoom",
             "name": "Photo-motion zoom (Ken Burns, fixed)",
             "available": True,

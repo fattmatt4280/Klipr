@@ -100,6 +100,20 @@ def run_once():
             log_event(CONFIG.crm_log_path, "merge_done", user_id=str(user_id), job_id=str(jid),
                       kind=kind, render_id=out["render_id"])
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
+        elif kind == "prompt_edit":
+            # Prompt-to-Edit reel: one plan, one ffmpeg render in the
+            # worker, never in the request handler. Output is a new
+            # finished_video + render row, same as /edit and /merge.
+            from app import prompt_edit as pe
+            out = pe.execute_prompt_edit(conn, get_storage(CONFIG), user_id, payload, job_id=jid)
+            queue.set_result(conn, jid, {"render_id": out["render_id"], "project_id": out["project_id"],
+                                         "asset_id": out["asset_id"], "file_path": out["file_path"],
+                                         "duration_sec": out["duration_sec"],
+                                         "download_path": out["download_path"], "url": out["url"],
+                                         "title": out.get("title")})
+            log_event(CONFIG.crm_log_path, "prompt_edit_done", user_id=str(user_id), job_id=str(jid),
+                      kind=kind, render_id=out["render_id"], duration_sec=out["duration_sec"])
+            log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         elif kind == "edit":
             # Composed edit job (trim + zoom + text + captions + music):
             # one ffmpeg pass in the worker, never in the handler.
