@@ -161,31 +161,34 @@ def run_once():
                       usage=out.get("usage"))
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         elif kind == "tiktok_draft":
-            # TikTok Upload/draft (Shop Flow v1): token refresh, optional
-            # hflip, chunked upload to the creator's inbox, external_posts
-            # log. Terminal TikTok errors (not-configured / not-connected
-            # / limit-reached / token-expired) fail the job outright —
-            # retrying them is pointless, they only change when Matt
-            # acts (creates the app, reconnects, finishes a draft).
-            # Transient errors (tiktok-error / upload-failed) keep the
-            # normal retry path via the outer except.
+            # TikTok Upload/draft: token refresh, optional hflip,
+            # chunked upload to the creator's inbox, external_posts
+            # log. Same job for swap_ugc, asset, and video_url. Terminal
+            # errors (not-configured / not-connected / limit-reached /
+            # token-expired / invalid-source) fail the job outright —
+            # retrying them is pointless. Transient errors (tiktok-error
+            # / upload-failed, including a blip downloading video_url)
+            # keep the normal retry path via the outer except.
             from app import tiktok_draft as td
             try:
                 out = td.execute_tiktok_draft(conn, get_storage(CONFIG), user_id, payload, job_id=jid)
             except td.TikTokDraftError as e:
                 queue.set_result(conn, jid, {"kind": e.kind, "error": e.message})
                 if e.kind in (td.KIND_NOT_CONFIGURED, td.KIND_NOT_CONNECTED,
-                              td.KIND_LIMIT_REACHED, td.KIND_TOKEN_EXPIRED):
+                              td.KIND_LIMIT_REACHED, td.KIND_TOKEN_EXPIRED,
+                              td.KIND_INVALID_SOURCE):
                     _fail_now(conn, jid, e.message)
                     print(f"failed terminal {jid}: {e}"); return False
                 raise
             queue.set_result(conn, jid, {"publish_id": out["publish_id"],
                                          "external_post_id": out["external_post_id"],
                                          "render_id": out["render_id"],
+                                         "asset_id": out.get("asset_id"),
+                                         "source": out["source"],
                                          "flip": out["flip"], "status": "sent"})
             log_event(CONFIG.crm_log_path, "tiktok_draft_done", user_id=str(user_id), job_id=str(jid),
                       kind=kind, publish_id=out["publish_id"], external_post_id=out["external_post_id"],
-                      flip=out["flip"])
+                      source=out["source"], flip=out["flip"])
             log_event(CONFIG.crm_log_path, "job_done", user_id=str(user_id), job_id=str(jid), kind=kind, output=out)
         else:
             raise RuntimeError(f"unknown job kind: {kind}")

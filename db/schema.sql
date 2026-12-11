@@ -289,12 +289,19 @@ CREATE TABLE IF NOT EXISTS external_posts (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   brand_id uuid NOT NULL REFERENCES brands(id) ON DELETE CASCADE,
-  render_id uuid NOT NULL REFERENCES renders(id) ON DELETE RESTRICT,
+  -- Nullable for non-swap TikTok inbox drafts (source asset / video_url), which have no render.
+  -- POST /external_posts and source=swap_ugc still require a render (enforced in Python).
+  render_id uuid REFERENCES renders(id) ON DELETE RESTRICT,
   platform text NOT NULL CHECK (platform IN ('instagram','tiktok','youtube','facebook')),
-  platform_post_id text NOT NULL, cta_keyword text NOT NULL,
+  platform_post_id text NOT NULL,
+  -- Nullable for non-swap TikTok drafts that omit cta_keyword. UNIQUE allows multiple NULLs.
+  -- POST /external_posts and source=swap_ugc still require a non-empty keyword.
+  cta_keyword text,
   acqr_tag text, -- ACQR attribution tag, e.g. "acqr=ugc-...-fattmatt444" (added live via Supabase migration 20261128160107; stored verbatim, no format enforced server-side)
   ads_only boolean NOT NULL DEFAULT false, -- Shop Flow v1: true when the post went out as Ads Only (never for a draft — the Ads Only gate blocks that path)
   flip boolean NOT NULL DEFAULT false, -- Shop Flow v1: true when the posted video was horizontally flipped at posting time
+  -- Set when a TikTok draft was sent from a Klipr asset (source=asset). Null for swap_ugc and video_url.
+  asset_id uuid REFERENCES assets(id) ON DELETE RESTRICT,
   posted_at timestamptz NOT NULL DEFAULT now(),
   posted_by text NOT NULL CHECK (posted_by IN ('manual','muse','api')),
   created_at timestamptz NOT NULL DEFAULT now(),
